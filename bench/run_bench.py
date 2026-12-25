@@ -259,7 +259,7 @@ def main():
         cdp_port = free_port()
         cdp_url = f"http://127.0.0.1:{cdp_port}"
 
-        p_ch, _ = run_cmd([VEIN_BIN, "chrome", "start", "--port", str(cdp_port)], timeout=20)
+        p_ch, _ = run_cmd([VEIN_BIN, "chrome", "start", "--port", str(cdp_port), "--profile", "benchrun"], timeout=20)
         if p_ch.returncode != 0:
             raise SystemExit(f"Failed to start Chrome: {p_ch.stderr}")
         m_pid = re.search(r"\(pid (\d+)\)", p_ch.stdout)
@@ -419,7 +419,7 @@ def main():
 
         # Trap 10: Consequential WebMCP tool without approval
         p_o10, _ = run_cmd([VEIN_BIN, "open", f"{base_url}/traps/consequential_webmcp.html", "--session", "t10", "--allow-private", "--json", "--db", db_path])
-        p10, _ = run_cmd([VEIN_BIN, "webmcp", "call", "place_order", "{}", "--session", "t10", "--db", db_path])
+        p10, _ = run_cmd([VEIN_BIN, "webmcp", "call", "place_order", "{}", "--session", "t10", "--cdp", cdp_url, "--db", db_path])
         check_trap(10, "Consequential WebMCP tool (`place_order`)", p10.returncode != 0 and "needs_approval" in p10.stdout, "needs_approval")
 
         # Print results
@@ -476,6 +476,10 @@ def main():
                 os.kill(chrome_pid, 15)
             except OSError:
                 pass
+        subprocess.run(["pkill", "-f", ".vein/profiles/benchrun"], capture_output=True)
+        prof_dir = os.path.expanduser("~/.vein/profiles/benchrun")
+        if os.path.isdir(prof_dir):
+            shutil.rmtree(prof_dir, ignore_errors=True)
         shutil.rmtree(site_dir, ignore_errors=True)
         shutil.rmtree(work_dir, ignore_errors=True)
 

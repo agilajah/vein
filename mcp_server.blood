@@ -538,11 +538,11 @@ pub fn handle_mcp_line_warm(
         return (.None, move warm_cdp)
     }
     if method == "initialize" {
-        let res = "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"vein\",\"version\":\"0.1.0\"}}"
+        let res = "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"vein\",\"version\":\"0.2.0\"}}"
         return (.Some(mcp_rpc_ok(id_raw, res)), move warm_cdp)
     }
     if method == "server/discover" {
-        let res = "{\"protocolVersion\":\"2026-07-28\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"vein\",\"version\":\"0.1.0\"},\"tools\":${mcp_tools_array_json()}}"
+        let res = "{\"protocolVersion\":\"2026-07-28\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"vein\",\"version\":\"0.2.0\"},\"tools\":${mcp_tools_array_json()}}"
         return (.Some(mcp_rpc_ok(id_raw, res)), move warm_cdp)
     }
     if method == "ping" {

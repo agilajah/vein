@@ -177,7 +177,7 @@ priv fn println_out(s: str) needs { std.sys.Stdio } {
 
 priv fn print_help() needs { std.sys.Stdio } {
     println_out("""
-    vein 0.1.0 — hybrid agentic browser engine
+    vein 0.2.0 — hybrid agentic browser engine
 
     Usage:
       vein open <url> [--session ID] [--profile NAME] [--lane auto|fast|chrome] [--cdp URL] [--allow-private] [--text] [--json] [--db PATH]
@@ -219,7 +219,7 @@ pub fn main() -> u8 {
             return 0u8
         }
         if args[0] == "--version" || args[0] == "-V" {
-            println_out("vein 0.1.0")
+            println_out("vein 0.2.0")
             return 0u8
         }
         let cmd = args[0]
@@ -515,7 +515,9 @@ pub fn main() -> u8 {
                     } else {
                         opts.cdp
                     }
-                    let res = perform_action(opts.session, "click", target, "", opts.approve, eff_cdp)
+                    let dl_dir = profile_download_dir(profile)
+                    let _ = try std.sys.Fs.make_dir_all(dl_dir)
+                    let res = perform_action_in_dir(opts.session, "click", target, "", opts.approve, eff_cdp, dl_dir)
                     if opts.json_out {
                         println_out(std.json.encode<ActionResult>(res))
                     } else {

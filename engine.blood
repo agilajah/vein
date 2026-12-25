@@ -191,6 +191,7 @@ priv fn cdp_action_with_retry(
     act: str,
     selector: str,
     value: str,
+    download_dir: str,
     ts: i64,
     move existing: Option<CdpSession>,
 ) -> (Result<(str, PageSnapshot), CdpError>, Option<CdpSession>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
@@ -198,6 +199,9 @@ priv fn cdp_action_with_retry(
     match move conn_res {
         .Err(ce) => (.Err(ce), .None)
         .Ok(cdp) => {
+            if !download_dir.is_empty() && !was_reused {
+                cdp_session_enable_downloads(mut cdp, download_dir)
+            }
             match (try cdp_session_action_and_snapshot(mut cdp, act, selector, value, ts)) {
                 .Ok(pair) => (.Ok(move pair), .Some(move cdp))
                 .Err(e) => {
@@ -208,6 +212,9 @@ priv fn cdp_action_with_retry(
                     match (try cdp_session_connect_tab(cdp_base, preferred_tab_id)) {
                         .Err(ce2) => (.Err(ce2), .None)
                         .Ok(cdp2) => {
+                            if !download_dir.is_empty() {
+                                cdp_session_enable_downloads(mut cdp2, download_dir)
+                            }
                             match (try cdp_session_action_and_snapshot(mut cdp2, act, selector, value, ts)) {
                                 .Ok(pair2) => (.Ok(move pair2), .Some(move cdp2))
                                 .Err(e2) => {
@@ -449,13 +456,14 @@ priv fn open_url(
     res
 }
 
-pub fn perform_action_warm(
+priv fn perform_action_warm_impl(
     session_id: str,
     action: str,
     target: str,
     value: str,
     approved: bool,
     cdp_url_opt: Option<str>,
+    download_dir: str,
     move warm_cdp: Option<CdpSession>,
 ) -> (ActionResult, Option<CdpSession>) needs { sql.Db, http.Client, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup } {
     let ses_opt: Option<SessionRecord> = try ensure_session(session_id, "fast", default_policy())
@@ -557,7 +565,7 @@ pub fn perform_action_warm(
     } else {
         match cdp_url_opt {
             .Some(cdp_base) => {
-                let (r, w) = cdp_action_with_retry(cdp_base, pref_tab, act, selector, value, ts, move warm_cdp)
+                let (r, w) = cdp_action_with_retry(cdp_base, pref_tab, act, selector, value, download_dir, ts, move warm_cdp)
                 match move r {
                     .Ok(pair) => {
                         let (out_txt, s) = move pair
@@ -578,6 +586,32 @@ pub fn perform_action_warm(
 
     let res = finalize_step(session_id, act, target, value, outcome_msg, risk, approved, false, .Some(prev), move next)
     (res, move next_warm)
+}
+
+pub fn perform_action_warm(
+    session_id: str,
+    action: str,
+    target: str,
+    value: str,
+    approved: bool,
+    cdp_url_opt: Option<str>,
+    move warm_cdp: Option<CdpSession>,
+) -> (ActionResult, Option<CdpSession>) needs { sql.Db, http.Client, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup } {
+    perform_action_warm_impl(session_id, action, target, value, approved, cdp_url_opt, "", move warm_cdp)
+}
+
+pub fn perform_action_in_dir(
+    session_id: str,
+    action: str,
+    target: str,
+    value: str,
+    approved: bool,
+    cdp_url_opt: Option<str>,
+    download_dir: str,
+) -> ActionResult needs { sql.Db, http.Client, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup } {
+    let (res, warm) = perform_action_warm_impl(session_id, action, target, value, approved, cdp_url_opt, download_dir, .None)
+    close_optional_cdp(move warm)
+    res
 }
 
 pub fn upload_file_warm(
