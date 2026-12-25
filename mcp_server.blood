@@ -122,6 +122,19 @@ priv struct McpHandoffArgs {
     pub return_to_headless: bool = false
 }
 
+@derive(std.Json)
+priv struct McpUploadArgs {
+    pub session_id: str = "default"
+    pub target: str = ""
+    pub path: str = ""
+    pub approved: bool = false
+}
+
+@derive(std.Json)
+priv struct McpDownloadsArgs {
+    pub profile: str = ""
+}
+
 pub fn parse_kv_pairs(items: [str]) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
     for raw in items {
@@ -148,7 +161,9 @@ pub fn mcp_tools_array_json() -> str {
         "{\"name\":\"vein_open\",\"description\":\"Open a URL using the hybrid Fast/Chrome lane (auto-escalates JS apps to Chrome) with safety filtering and compact @eN page map.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"session_id\":{\"type\":\"string\"},\"lane\":{\"type\":\"string\",\"enum\":[\"auto\",\"fast\",\"chrome\"]},\"allow_private_ips\":{\"type\":\"boolean\"},\"include_text\":{\"type\":\"boolean\"}},\"required\":[\"url\"]}}",
         "{\"name\":\"vein_map\",\"description\":\"Return the latest compact @eN interactive page map for a session.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"include_text\":{\"type\":\"boolean\"}}}}",
         "{\"name\":\"vein_diff\",\"description\":\"Return the structural diff from the most recent step in a session.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"}}}}",
-        "{\"name\":\"vein_act\",\"description\":\"Perform click, type, press, select, or webmcp action on a target ref or tool with risk gating and diff output.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"action\":{\"type\":\"string\",\"enum\":[\"click\",\"type\",\"press\",\"select\",\"webmcp\"]},\"target\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"},\"approved\":{\"type\":\"boolean\"}},\"required\":[\"action\"]}}",
+        "{\"name\":\"vein_act\",\"description\":\"Perform click, hover, type, press, select, or webmcp action on a target ref (or xy:X,Y for coordinate click/hover) with real browser input, risk gating, and diff output.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"action\":{\"type\":\"string\",\"enum\":[\"click\",\"hover\",\"type\",\"press\",\"select\",\"webmcp\"]},\"target\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"},\"approved\":{\"type\":\"boolean\"}},\"required\":[\"action\"]}}",
+        "{\"name\":\"vein_upload\",\"description\":\"Attach a local file to an <input type='file'> element via CDP DOM.setFileInputFiles.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"target\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"approved\":{\"type\":\"boolean\"}},\"required\":[\"target\",\"path\"]}}",
+        "{\"name\":\"vein_downloads\",\"description\":\"List completed downloads saved in the active profile's download directory.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"profile\":{\"type\":\"string\"}}}}",
         "{\"name\":\"vein_scroll\",\"description\":\"Scroll the active Chrome page down, up, top, or bottom and return the diff.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"direction\":{\"type\":\"string\",\"enum\":[\"down\",\"up\",\"top\",\"bottom\"]},\"pixels\":{\"type\":\"integer\"}}}}",
         "{\"name\":\"vein_wait\",\"description\":\"Wait until a CSS selector becomes visible or text appears on the active Chrome page (including open Shadow DOM), then return the diff.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"target\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"}},\"required\":[\"target\"]}}",
         "{\"name\":\"vein_screenshot\",\"description\":\"Capture a PNG screenshot from the active Chrome tab (returns MCP image block, optionally saves to path).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}}}}",
@@ -222,14 +237,14 @@ priv fn maybe_autostart_for_mcp(
     name: str,
     args_json: str,
     opts: McpServerOpts,
-) -> Result<Option<str>, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+) -> Result<Option<str>, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, sql.Db, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
     if opts.cdp_url is .Some(_) {
         return .Ok(opts.cdp_url.clone())
     }
     if !opts.auto_start {
         return .Ok(.None)
     }
-    let need_chrome = if name == "vein_wait" || name == "vein_scroll" || name == "vein_screenshot" || name == "vein_tabs" || name == "vein_tab_new" || name == "vein_tab_switch" || name == "vein_tab_close" || name == "vein_api_call" {
+    let need_chrome = if name == "vein_wait" || name == "vein_scroll" || name == "vein_screenshot" || name == "vein_tabs" || name == "vein_tab_new" || name == "vein_tab_switch" || name == "vein_tab_close" || name == "vein_api_call" || name == "vein_upload" {
         true
     } else if name == "vein_open" {
         let args = std.json.decode<McpOpenArgs>(args_json) ?? McpOpenArgs {}
@@ -237,7 +252,16 @@ priv fn maybe_autostart_for_mcp(
     } else if name == "vein_act" {
         let args = std.json.decode<McpActArgs>(args_json) ?? McpActArgs {}
         let a = ascii_lower(args.action)
-        a == "type" || a == "press" || a == "select" || a == "scroll" || a == "webmcp"
+        if a == "click" {
+            let prev_opt: Option<PageSnapshot> = match (try latest_snapshot(args.session_id)) { .Ok(o) => o, .Err(_) => .None }
+            let on_chrome = match prev_opt {
+                .Some(p) => p.lane == "chrome"
+                .None => false
+            }
+            on_chrome || args.target.starts_with("xy:")
+        } else {
+            a == "hover" || a == "type" || a == "press" || a == "select" || a == "scroll" || a == "webmcp" || args.target.starts_with("xy:")
+        }
     } else {
         false
     }
@@ -302,6 +326,20 @@ pub fn handle_mcp_tool_warm(
         }
         let (res, next_warm) = perform_action_warm(args.session_id, args.action, args.target, args.value, args.approved, eff_cdp, move warm_cdp)
         return (mcp_text_result(render_action_result(res, false), !res.ok), move next_warm)
+    }
+    if name == "vein_upload" {
+        let args = std.json.decode<McpUploadArgs>(args_json) ?? McpUploadArgs {}
+        if args.target.is_empty() || args.path.is_empty() {
+            return (mcp_text_result("missing required arguments: target and path", true), move warm_cdp)
+        }
+        let (res, next_warm) = upload_file_warm(args.session_id, args.target, args.path, args.approved, eff_cdp, move warm_cdp)
+        return (mcp_text_result(render_action_result(res, false), !res.ok), move next_warm)
+    }
+    if name == "vein_downloads" {
+        let args = std.json.decode<McpDownloadsArgs>(args_json) ?? McpDownloadsArgs {}
+        let prof = if args.profile.trim().is_empty() { opts.profile.clone() } else { args.profile.clone() }
+        let items = list_profile_downloads(prof)
+        return (mcp_text_result(std.json.encode<Vec<DownloadEntry>>(items), false), move warm_cdp)
     }
     if name == "vein_scroll" {
         let args = std.json.decode<McpScrollArgs>(args_json) ?? McpScrollArgs {}

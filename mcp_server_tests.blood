@@ -49,6 +49,9 @@ test "mcp server handles initialize, tools/list, and tools/call end to end" {
             && r.contains("vein_compile")
             && r.contains("vein_run_playbook")
             && r.contains("vein_handoff")
+            && r.contains("vein_upload")
+            && r.contains("vein_downloads")
+            && r.contains("hover")
             && r.contains("vein_replay")
 
         let disc_reply = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"server/discover\",\"params\":{}}", .None)
@@ -66,6 +69,8 @@ test "mcp server handles initialize, tools/list, and tools/call end to end" {
             && r.contains("vein_compile")
             && r.contains("vein_run_playbook")
             && r.contains("vein_handoff")
+            && r.contains("vein_upload")
+            && r.contains("vein_downloads")
 
         let open_reply = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"vein_open\",\"arguments\":{\"url\":\"https://example.com/\",\"session_id\":\"m1\"}}}", .None)
         assert open_reply is .Some(r) && r.contains("Portal") && r.contains("@e1")

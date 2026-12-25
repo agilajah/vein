@@ -80,7 +80,7 @@ pub fn compile_steps_to_playbook(
                 value: "",
                 approved: false,
             })
-        } else if act == "click" || act == "type" || act == "select" || act == "press" {
+        } else if act == "click" || act == "hover" || act == "type" || act == "select" || act == "press" || act == "upload" {
             if st.target.is_empty() {
                 pb_steps.push(PlaybookStep {
                     action: act,
@@ -220,7 +220,7 @@ pub fn resolve_playbook_element(snap: PageSnapshot, step: PlaybookStep) -> Optio
 }
 
 priv fn step_needs_chrome(act: str) -> bool {
-    act == "type" || act == "select" || act == "scroll" || act == "press" || act == "wait" || act == "webmcp" || act == "tab_new"
+    act == "hover" || act == "type" || act == "select" || act == "scroll" || act == "press" || act == "wait" || act == "webmcp" || act == "tab_new" || act == "upload"
 }
 
 priv fn cdp_base_for_step(
@@ -335,7 +335,7 @@ pub fn run_playbook_warm(
             let (r, nw) = perform_action_warm(session_id, act, sub_sel, sub_val, approved, eff_cdp, move cur_warm)
             cur_warm = move nw
             r
-        } else if act == "click" || act == "type" || act == "select" || act == "press" {
+        } else if act == "click" || act == "hover" || act == "type" || act == "select" || act == "press" || act == "upload" {
             let needs_target = !sub_sel.is_empty() || !raw_step.fallback_role.is_empty() || !raw_step.fallback_name.is_empty()
             if needs_target {
                 let snap_opt: Option<PageSnapshot> = match (try latest_snapshot(session_id)) { .Ok(o) => o, .Err(_) => .None }
@@ -384,7 +384,11 @@ pub fn run_playbook_warm(
                         }, move cur_warm)
                     }
                     .Some(el) => {
-                        let (r, nw) = perform_action_warm(session_id, act, el.ref_id, sub_val, approved, eff_cdp, move cur_warm)
+                        let (r, nw) = if act == "upload" {
+                            upload_file_warm(session_id, el.ref_id, sub_val, approved, eff_cdp, move cur_warm)
+                        } else {
+                            perform_action_warm(session_id, act, el.ref_id, sub_val, approved, eff_cdp, move cur_warm)
+                        }
                         cur_warm = move nw
                         r
                     }

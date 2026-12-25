@@ -143,3 +143,25 @@ test "scoped cdp commands, sessionId extraction, and engine port helpers work" {
     assert engine_default_port("lightpanda", "default") == 9322u16
     assert engine_default_port("lightpanda", "work") == profile_default_port("work") + 100u16
 }
+
+test "xy, oopif, objectId, contenteditable, and iframe helpers work" {
+    assert parse_xy_selector("xy:120,340") == .Some((120, 340))
+    assert parse_xy_selector("xy: 5, 9 ") == .Some((5, 9))
+    assert parse_xy_selector("#btn") == .None
+    assert parse_xy_selector("xy:bad") == .None
+
+    assert parse_oopif_selector("oopif::TID123 >> #pay-btn") == .Some(("TID123", "#pay-btn"))
+    assert parse_oopif_selector("#pay-btn") == .None
+
+    let oid = extract_object_id_json("{\"id\":7,\"result\":{\"result\":{\"objectId\":\"obj-99\"}}}")?
+    assert oid == "obj-99"
+
+    let insp = cdp_inspector_js()
+    assert insp.contains("contenteditable")
+    assert insp.contains("cross_origin_iframes")
+    assert insp.contains("path::")
+
+    let prep = cdp_prepare_input_js("click", "path::frame:#f1 >> #btn")
+    assert prep.contains("resolveSelWithOffset")
+    assert prep.contains("may_navigate")
+}

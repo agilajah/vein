@@ -102,6 +102,53 @@ priv fn take_or_connect_cdp(
     }
 }
 
+priv fn enable_downloads_on_warm(download_dir: str, move opt: Option<CdpSession>) -> Option<CdpSession> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    match move opt {
+        .Some(s) => {
+            cdp_session_enable_downloads(mut s, download_dir)
+            .Some(move s)
+        }
+        .None => .None
+    }
+}
+
+priv fn cdp_upload_with_retry(
+    cdp_base: str,
+    preferred_tab_id: Option<str>,
+    selector: str,
+    file_path: str,
+    ts: i64,
+    move existing: Option<CdpSession>,
+) -> (Result<(str, PageSnapshot), CdpError>, Option<CdpSession>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let (conn_res, was_reused) = take_or_connect_cdp(cdp_base, preferred_tab_id, move existing)
+    match move conn_res {
+        .Err(ce) => (.Err(ce), .None)
+        .Ok(cdp) => {
+            match (try cdp_session_upload_and_snapshot(mut cdp, selector, file_path, ts)) {
+                .Ok(pair) => (.Ok(move pair), .Some(move cdp))
+                .Err(e) => {
+                    cdp_session_close(move cdp)
+                    if !was_reused {
+                        return (.Err(e), .None)
+                    }
+                    match (try cdp_session_connect_tab(cdp_base, preferred_tab_id)) {
+                        .Err(ce2) => (.Err(ce2), .None)
+                        .Ok(cdp2) => {
+                            match (try cdp_session_upload_and_snapshot(mut cdp2, selector, file_path, ts)) {
+                                .Ok(pair2) => (.Ok(move pair2), .Some(move cdp2))
+                                .Err(e2) => {
+                                    cdp_session_close(move cdp2)
+                                    (.Err(e2), .None)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 priv fn cdp_open_with_retry(
     cdp_base: str,
     preferred_tab_id: Option<str>,
@@ -315,7 +362,25 @@ pub fn open_url_warm(
                 let (r, w) = cdp_open_with_retry(cdp_base, pref_tab, url, ts, move warm_cdp)
                 match r {
                     .Ok(s) => (.Ok(move s), move w)
-                    .Err(e) => (.Err(e.message), move w)
+                    .Err(e) => {
+                        if normalize_engine_name(cdp_opts.engine) == "lightpanda" && cdp_opts.cdp_url.is_none() && cdp_opts.auto_start {
+                            match (try resolve_or_autostart_cdp_engine(.None, "chrome", cdp_opts.profile, cdp_opts.headed)) {
+                                .Ok(ch_base) => {
+                                    let (r2, w2) = cdp_open_with_retry(ch_base, pref_tab, url, ts, move w)
+                                    match r2 {
+                                        .Ok(s2) => {
+                                            s2.warnings.push("lightpanda failed; auto-escalated to chrome")
+                                            (.Ok(move s2), move w2)
+                                        }
+                                        .Err(e2) => (.Err(e2.message), move w2)
+                                    }
+                                }
+                                .Err(_) => (.Err(e.message), move w)
+                            }
+                        } else {
+                            (.Err(e.message), move w)
+                        }
+                    }
                 }
             }
         }
@@ -363,6 +428,9 @@ pub fn open_url_warm(
             let _ = try set_active_tab_id(session_id, ref_cdp.tab_id)
         }
     }
+    let dl_dir = profile_download_dir(cdp_opts.profile)
+    let _ = try std.sys.Fs.make_dir_all(dl_dir)
+    next_warm = enable_downloads_on_warm(dl_dir, move next_warm)
     let res = finalize_step(session_id, "open", url, "", "opened ${snap.url}", "safe", false, include_text, prev_opt, move snap)
     (res, move next_warm)
 }
@@ -411,6 +479,12 @@ pub fn perform_action_warm(
 
     if act == "scroll" {
         selector = if target.is_empty() { "down" } else { ascii_lower(target) }
+    } else if (act == "click" || act == "hover") && target.starts_with("xy:") {
+        if parse_xy_selector(target).is_none() {
+            return (error_result(ErrorSpec { session_id: session_id.clone(), status: "error", message: "invalid coordinate target '$target' (expected xy:X,Y)", risk: "safe" }), move warm_cdp)
+        }
+        selector = target.clone()
+        risk = "safe"
     } else if act == "webmcp" {
         tool_opt = find_webmcp_tool(prev, target)
         let .Some(t) = tool_opt else {
@@ -503,6 +577,55 @@ pub fn perform_action_warm(
     }
 
     let res = finalize_step(session_id, act, target, value, outcome_msg, risk, approved, false, .Some(prev), move next)
+    (res, move next_warm)
+}
+
+pub fn upload_file_warm(
+    session_id: str,
+    target_ref: str,
+    file_path: str,
+    approved: bool,
+    cdp_url_opt: Option<str>,
+    move warm_cdp: Option<CdpSession>,
+) -> (ActionResult, Option<CdpSession>) needs { std.sys.Env, std.sys.Fs, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup } {
+    let ses_opt: Option<SessionRecord> = try ensure_session(session_id, "chrome", default_policy())
+    let .Some(ses) = ses_opt else {
+        return (error_result(ErrorSpec { session_id: session_id.clone(), status: "error", message: "failed to load session", risk: "safe" }), move warm_cdp)
+    }
+    let pol = decode_policy_or_default(ses.policy_json)
+    let prev_opt: Option<PageSnapshot> = match (try latest_snapshot(session_id)) { .Ok(o) => o, .Err(_) => .None }
+    let .Some(prev) = prev_opt else {
+        return (error_result(ErrorSpec { session_id: session_id.clone(), status: "error", message: "no active page in session '$session_id'; run `vein open <url>` first", risk: "safe" }), move warm_cdp)
+    }
+    let el_opt = find_element_by_ref(prev, target_ref)
+    let .Some(el) = el_opt else {
+        return (error_result(ErrorSpec { session_id: session_id.clone(), status: "error", message: "element ref '$target_ref' not found on current page", risk: "safe" }), move warm_cdp)
+    }
+    match check_action_policy("upload", .Some(el.clone()), .None, approved, pol) {
+        .Deny { reason } => return (error_result(ErrorSpec { session_id: session_id.clone(), status: "denied", message: reason, risk: "blocked" }), move warm_cdp)
+        .RequireApproval { reason, risk: r } => return (error_result(ErrorSpec { session_id: session_id.clone(), status: "needs_approval", message: reason, risk: r }), move warm_cdp)
+        .Allow => ()
+    }
+    if !(std.sys.Fs.exists(file_path) ?? false) {
+        return (error_result(ErrorSpec { session_id: session_id.clone(), status: "error", message: "file not found: '$file_path'", risk: el.risk }), move warm_cdp)
+    }
+    let abs_path = if file_path.starts_with("/") {
+        file_path.clone()
+    } else {
+        let pwd = std.sys.Env.var("PWD") ?? ""
+        if pwd.is_empty() { file_path.clone() } else { std.path.join(pwd, file_path) }
+    }
+    let .Some(cdp_base) = cdp_url_opt else {
+        return (error_result(ErrorSpec { session_id: session_id.clone(), status: "error", message: "file upload requires a live Chrome CDP lane", risk: el.risk }), move warm_cdp)
+    }
+    let pref_tab = session_preferred_tab(session_id)
+    let ts = now_millis()
+    let (up_res, next_warm) = cdp_upload_with_retry(cdp_base, pref_tab, el.selector, abs_path, ts, move warm_cdp)
+    let (msg, next_snap) = match move up_res {
+        .Ok(pair) => move pair
+        .Err(e) => return (error_result(ErrorSpec { session_id: session_id.clone(), status: "error", message: e.message, risk: el.risk }), move next_warm)
+    }
+    let res = finalize_step(session_id, "upload", target_ref, abs_path, msg, el.risk, approved, false, .Some(prev), move next_snap)
     (res, move next_warm)
 }
 

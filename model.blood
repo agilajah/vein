@@ -89,6 +89,13 @@ pub struct PlaybookRunResult {
 }
 
 @derive(std.Json, Eq, Show)
+pub struct DownloadEntry {
+    pub name: str = ""
+    pub path: str = ""
+    pub size_bytes: u64 = 0u64
+}
+
+@derive(std.Json, Eq, Show)
 pub struct PageSnapshot {
     pub url: str = ""
     pub title: str = ""

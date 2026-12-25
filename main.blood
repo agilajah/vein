@@ -20,6 +20,7 @@ priv struct CliOpts {
     timeout_ms: u64 = 5_000u64
     scroll_px: u64 = 600u64
     port: u16 = 0u16
+    xy: str = ""
     name_opt: str = ""
     reason: str = ""
     wait_enter: bool = false
@@ -124,6 +125,9 @@ priv fn parse_cli_opts(args: [str], start: u64) -> CliOpts {
         } else if a == "--var" && i + 1 < args.len() {
             opts.vars.push(args[i + 1].clone())
             i += 2
+        } else if a == "--xy" && i + 1 < args.len() {
+            opts.xy = args[i + 1].clone()
+            i += 2
         } else if a == "--name" && i + 1 < args.len() {
             opts.name_opt = args[i + 1].clone()
             i += 2
@@ -179,7 +183,10 @@ priv fn print_help() needs { std.sys.Stdio } {
       vein open <url> [--session ID] [--profile NAME] [--lane auto|fast|chrome] [--cdp URL] [--allow-private] [--text] [--json] [--db PATH]
       vein map [--session ID] [--text] [--json] [--db PATH]
       vein diff [--session ID] [--json] [--db PATH]
-      vein click <@eN> [--session ID] [--profile NAME] [--approve] [--cdp URL] [--json] [--db PATH]
+      vein click <@eN> | --xy X,Y [--session ID] [--profile NAME] [--engine E] [--approve] [--cdp URL] [--json] [--db PATH]
+      vein hover <@eN> | --xy X,Y [--session ID] [--profile NAME] [--engine E] [--cdp URL] [--json] [--db PATH]
+      vein upload <@eN> <FILE_PATH> [--session ID] [--profile NAME] [--engine E] [--approve] [--cdp URL] [--json] [--db PATH]
+      vein downloads [--profile NAME] [--json]
       vein type <@eN> <text> [--session ID] [--profile NAME] [--approve] [--cdp URL] [--json] [--db PATH]
       vein select <@eN> <option> [--session ID] [--profile NAME] [--approve] [--cdp URL] [--json] [--db PATH]
       vein scroll [down|up|top|bottom] [--px N] [--session ID] [--profile NAME] [--cdp URL] [--json] [--db PATH]
@@ -483,13 +490,17 @@ pub fn main() -> u8 {
                     return 0u8
                 }
                 if cmd == "click" {
-                    if opts.positionals.len() == 0 {
-                        std.sys.Stdio.eprintln("usage: vein click <@eN>")
+                    let target = if !opts.xy.is_empty() {
+                        "xy:${opts.xy}"
+                    } else if opts.positionals.len() > 0 {
+                        opts.positionals[0].clone()
+                    } else {
+                        std.sys.Stdio.eprintln("usage: vein click <@eN> | --xy X,Y")
                         return 2u8
                     }
                     let eff_cdp: Option<str> = if opts.cdp.is_none() {
                         let prev_opt: Option<PageSnapshot> = match (try latest_snapshot(opts.session)) { .Ok(o) => o, .Err(_) => .None }
-                        let need_chrome = match prev_opt {
+                        let need_chrome = target.starts_with("xy:") || match prev_opt {
                             .Some(p) => p.lane == "chrome"
                             .None => false
                         }
@@ -504,13 +515,72 @@ pub fn main() -> u8 {
                     } else {
                         opts.cdp
                     }
-                    let res = perform_action(opts.session, "click", opts.positionals[0], "", opts.approve, eff_cdp)
+                    let res = perform_action(opts.session, "click", target, "", opts.approve, eff_cdp)
                     if opts.json_out {
                         println_out(std.json.encode<ActionResult>(res))
                     } else {
                         println_out(render_action_result(res, false))
                     }
                     return if res.ok { 0u8 } else { 1u8 }
+                }
+                if cmd == "hover" {
+                    let target = if !opts.xy.is_empty() {
+                        "xy:${opts.xy}"
+                    } else if opts.positionals.len() > 0 {
+                        opts.positionals[0].clone()
+                    } else {
+                        std.sys.Stdio.eprintln("usage: vein hover <@eN> | --xy X,Y")
+                        return 2u8
+                    }
+                    let eff_cdp: Option<str> = match (try resolve_or_autostart_cdp_engine(opts.cdp, engine, profile, opts.headed)) {
+                        .Ok(u) => .Some(u)
+                        .Err(e) => {
+                            std.sys.Stdio.eprintln("vein: ${e.message}")
+                            return 1u8
+                        }
+                    }
+                    let res = perform_action(opts.session, "hover", target, "", false, eff_cdp)
+                    if opts.json_out {
+                        println_out(std.json.encode<ActionResult>(res))
+                    } else {
+                        println_out(render_action_result(res, false))
+                    }
+                    return if res.ok { 0u8 } else { 1u8 }
+                }
+                if cmd == "upload" {
+                    if opts.positionals.len() < 2 {
+                        std.sys.Stdio.eprintln("usage: vein upload <@eN> <FILE_PATH>")
+                        return 2u8
+                    }
+                    let eff_cdp: Option<str> = match (try resolve_or_autostart_cdp_engine(opts.cdp, engine, profile, opts.headed)) {
+                        .Ok(u) => .Some(u)
+                        .Err(e) => {
+                            std.sys.Stdio.eprintln("vein: ${e.message}")
+                            return 1u8
+                        }
+                    }
+                    let (res, warm) = upload_file_warm(opts.session, opts.positionals[0], opts.positionals[1], opts.approve, eff_cdp, .None)
+                    close_optional_cdp(move warm)
+                    if opts.json_out {
+                        println_out(std.json.encode<ActionResult>(res))
+                    } else {
+                        println_out(render_action_result(res, false))
+                    }
+                    return if res.ok { 0u8 } else { 1u8 }
+                }
+                if cmd == "downloads" {
+                    let items = list_profile_downloads(profile)
+                    if opts.json_out {
+                        println_out(std.json.encode<Vec<DownloadEntry>>(items))
+                    } else if items.len() == 0 {
+                        println_out("No downloads in ${profile_download_dir(profile)}.")
+                    } else {
+                        println_out("DOWNLOADS (${items.len()}) in ${profile_download_dir(profile)}:")
+                        for it in items {
+                            println_out("  - ${it.name} (${it.size_bytes} bytes)  ${it.path}")
+                        }
+                    }
+                    return 0u8
                 }
                 if cmd == "type" {
                     if opts.positionals.len() < 2 {

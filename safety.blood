@@ -281,7 +281,7 @@ pub fn check_action_policy(
         .None => false
     }
     if policy.read_only {
-        if act == "click" || act == "type" || act == "press" || (act == "webmcp" && !is_webmcp_readonly) {
+        if act == "click" || act == "type" || act == "press" || act == "select" || act == "upload" || (act == "webmcp" && !is_webmcp_readonly) {
             return .Deny { reason: "session is in read-only mode; action '$act' is blocked" }
         }
     }

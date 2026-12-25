@@ -139,3 +139,49 @@ test "api_call_warm resolves relative url and enforces policy gates" {
         assert ro_res.status == "denied"
     }
 }
+
+test "upload_file_warm enforces read-only and missing file checks" {
+    let html = "<html><head><title>Upload</title></head><body><input id=\"f\" type=\"file\"></body></html>"
+    let h1 = http.ClientHeaders.new()
+    h1.append("content-type", "text/html")?
+    let cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Url { url: "https://upload.example.com/" },
+                reply: .Ok { status: 200u16, headers: move h1, body: std.bytes.of_str(html) },
+            },
+        ],
+    }
+
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Dns.Live,
+        http.DnsLookup,
+        sql.sqlite.Memory,
+        http.Client.Stub(move cfg),
+    } {
+        init_schema()?
+        let r = open_url("u1", "https://upload.example.com/", "fast", .None, false, false)
+        assert r.ok
+
+        let (miss_res, w1) = upload_file_warm("u1", "@e1", "/tmp/definitely-missing-vein-file.txt", false, .None, .None)
+        close_optional_cdp(move w1)
+        assert !miss_res.ok
+        assert miss_res.message.contains("file not found")
+
+        let ro_pol = Policy { read_only: true, require_approval_for_high_risk: true, block_private_ips: true, allowed_domains: [], blocked_domains: [] }
+        update_session_policy("u1", ro_pol)?
+        let (ro_res, w2) = upload_file_warm("u1", "@e1", "/tmp/definitely-missing-vein-file.txt", false, .None, .None)
+        close_optional_cdp(move w2)
+        assert !ro_res.ok
+        assert ro_res.status == "denied"
+    }
+}

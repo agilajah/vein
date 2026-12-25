@@ -22,8 +22,10 @@ Most agent browsers waste time, tokens, or trust in one of three ways:
 
 `vein` compiles to a single native binary and solves all three:
 
-- **Hybrid two-lane browsing:** Reads simple pages over native HTTP (`fast` lane, ~21.5 ms, 0 MB Chrome RAM) and automatically escalates JavaScript SPAs to Chrome/Chromium (`chrome` lane) even on default `--lane auto`.
-- **Multi-engine CDP (`chrome` | `lightpanda`):** Drives local Chrome/Chromium/Brave **or** [Lightpanda](https://lightpanda.io) (`--engine lightpanda` / `VEIN_ENGINE=lightpanda`), supporting both direct page WebSockets and flattened `Target.createTarget` + `Target.attachToTarget` sessions.
+- **3-tier auto-fallback (`fast` → `lightpanda` → `chrome`):** Reads simple pages over native HTTP (`fast` lane, ~11.5 ms, 0 MB Chrome RAM), optionally drives [Lightpanda](https://lightpanda.io) (`--engine lightpanda` / `VEIN_ENGINE=lightpanda`), and automatically escalates to real Chrome if a page needs JS or Lightpanda fails.
+- **Real browser input (`isTrusted: true`):** Dispatches genuine CDP mouse and keyboard events (`Input.dispatchMouseEvent`, `Input.dispatchKeyEvent`, `Input.insertText`) for `click`, `hover`, `type`, `press`, and coordinate clicks (`--xy X,Y` for `<canvas>` and closed Shadow DOM). Includes `[contenteditable]` rich-text editors and automatic navigation settle waits on link/form clicks.
+- **Same-origin & cross-origin `<iframe>` support:** Walks same-origin iframes (`path::frame:...`), Open Shadow DOM (`shadow::...`), and cross-origin OOPIFs (`oopif::<targetId>`) and exposes their controls as normal `@eN` refs.
+- **File uploads & download tracking:** Attaches local files via `DOM.setFileInputFiles` (`vein upload`) and routes downloads into the active profile's folder (`vein downloads`).
 - **Hidden API discovery & direct calls:** Watches `fetch` and `XMLHttpRequest` calls while browsing, surfaces discovered JSON endpoints right in the page map (method, URL, status, request key names, response shape), and lets agents call them directly inside the authenticated Chrome session (`vein api call`).
 - **Compiled 0-token playbooks:** Turns any recorded session into a reusable JSON playbook (`vein compile --param query=shoes`) and replays it deterministically in milliseconds with **0 LLM calls** (`vein run --var query=boots`). If the page changes and a target disappears, it stops with `needs_ai_fallback` and hands the live map back to the AI.
 - **"Take the Wheel" human handoff:** Pops open a visible Chrome window on the exact same saved profile and URL for 2FA, logins, or human verification checks (`vein handoff start`), then snaps control right back (`vein handoff resume --headless`).
@@ -34,7 +36,7 @@ Most agent browsers waste time, tokens, or trust in one of three ways:
 - **WebMCP detection:** Reads both declarative `<form toolname="...">` / `application/webmcp+json` tools and imperative `navigator.modelContext` tools in Chrome.
 - **Built-in safety firewall:** Strips hidden DOM content, flags prompt-injection phrases, fences page and API output, blocks unsafe URL schemes and private IPs by default, and pauses high-risk clicks, consequential WebMCP tools, and risky API calls until explicitly approved.
 - **SQLite flight recorder:** Saves every session, policy, active tab, snapshot, diff, and warning locally via `sql.sqlite` (`bsqlite`) for replay and playbook compilation.
-- **Native MCP stdio server:** Exposes **19 tools** over newline-delimited JSON-RPC 2.0 supporting both `2025-11-25` (`initialize`) and `2026-07-28` (`server/discover`).
+- **Native MCP stdio server:** Exposes **21 tools** over newline-delimited JSON-RPC 2.0 supporting both `2025-11-25` (`initialize`) and `2026-07-28` (`server/discover`).
 
 ## What the agent sees
 
@@ -90,7 +92,7 @@ ELEMENTS (2):
 ```mermaid
 flowchart LR
     Agent["Agent (CLI / MCP)"] --> Firewall["Safety Firewall"]
-    Firewall --> Fast["Fast Lane\n(21.5 ms, 0 MB Chrome)"]
+    Firewall --> Fast["Fast Lane\n(11.5 ms, 0 MB Chrome)"]
     Firewall --> CDP["CDP Lane\n(Chrome or Lightpanda)"]
     Fast -- "SPA auto-escalate" --> CDP
     Fast --> Refs["Stable @eN Refs +\nDiff & API Sniffer"]
@@ -102,7 +104,7 @@ flowchart LR
 
 ## Benchmarks
 
-Measured locally on macOS arm64 with the `--release` build (`./vein`, 6.8 MB) and headless Chrome. Reproduce both suites:
+Measured locally on macOS arm64 with the `--release` build (`./vein`) and headless Chrome (with real `isTrusted: true` CDP input enabled). Reproduce both suites:
 
 ```sh
 python3 bench/run_bench.py
@@ -117,10 +119,8 @@ Measured against `@playwright/mcp@latest` (`--headless --browser=chrome --isolat
 |---|---:|---:|---:|
 | Total response chars (6 steps) | 27,709 | **4,799** (82.7% fewer, 5.8x smaller) | **0 LLM tokens** |
 | Est. tokens (`chars/4`) | 6,927 | **1,200** | **0** |
-| Median per-action latency | 548.5 ms | **22.3 ms** | — |
-| 6-step workflow wall clock | 3,245.9 ms | **239.9 ms** | 341.2 ms* (0 LLM calls) |
-
-*\*In one back-to-back run, step 6 (`click` on an `<a href>` link) raced Chrome's navigation settle and stopped at step 6; an isolated replay completed 6/6 steps in 336 ms (`341.2 ms` wall clock). `compare.py` keeps the raw assertion visible so regressions surface honestly.*
+| Median per-action latency | 543.1 ms | **66.9 ms** | — |
+| 6-step workflow wall clock | 3,544.8 ms | **396.8 ms** | **273.0 ms** (PASS, 0 LLM calls) |
 
 | Security Trap | `@playwright/mcp` | `vein` |
 |---|---|---|
@@ -133,18 +133,18 @@ Measured against `@playwright/mcp@latest` (`--headless --browser=chrome --isolat
 
 | Mode | Total chars | Est. tokens (`chars/4`) | Savings vs mode |
 |---|---:|---:|---|
-| Raw HTML every step | 41,809 | 10,452 | 10.7x larger than vein |
-| Full `@eN` map every step | 19,542 | 4,886 | 5.0x larger than vein |
-| **`vein` diff mode (map once + diffs)** | **3,918** | **980** | **90.6% vs raw / 80.0% vs full map** |
+| Raw HTML every step | 41,809 | 10,452 | 10.5x larger than vein |
+| Full `@eN` map every step | 19,542 | 4,886 | 4.9x larger than vein |
+| **`vein` diff mode (map once + diffs)** | **3,968** | **992** | **90.5% vs raw / 79.7% vs full map** |
 
 ### Speed & hybrid routing (median latency)
 
 | Operation | Runs | Median | Note |
 |---|---:|---:|---|
-| Cold binary startup (`--version`) | 10 | 6.8 ms | native release binary |
-| Fast Lane (`open --lane fast`) | 5 | 21.5 ms | 0 MB Chrome RAM |
-| Cold Chrome CDP (`open --lane chrome`) | 5 | 56.8 ms | new WS per CLI call |
-| Warm MCP Chrome CDP (actions 2–6) | 5 | 15.9 ms | persistent WS in `vein mcp` |
+| Cold binary startup (`--version`) | 10 | 7.8 ms | native release binary |
+| Fast Lane (`open --lane fast`) | 5 | 11.5 ms | 0 MB Chrome RAM |
+| Cold Chrome CDP (`open --lane chrome`) | 5 | 57.0 ms | new WS per CLI call |
+| Warm MCP Chrome CDP (actions 2–6) | 5 | 52.3 ms | real `isTrusted` input + persistent WS |
 
 ### 10-trap security scorecard (10/10)
 
@@ -163,7 +163,7 @@ Measured against `@playwright/mcp@latest` (`--headless --browser=chrome --isolat
 
 ### Feature smoke checks
 
-- `vein_wait` (`#delayed-banner`): PASS (323.3 ms)
+- `vein_wait` (`#delayed-banner`): PASS (316.6 ms)
 - `vein_tabs`: PASS
 - `vein_screenshot`: PASS (51,254 bytes PNG)
 
@@ -194,8 +194,11 @@ blood build vein.main --release -o ./vein
 | `vein open <url> [--lane auto\|fast\|chrome] [--text] [--allow-private] [--json]` | Open a page (auto-escalates SPAs to CDP) and print its `@eN` map |
 | `vein map [--text] [--json]` | Print the latest active page map |
 | `vein diff [--json]` | Print the structural diff from the last step |
-| `vein click <@eN> [--approve] [--json]` | Click a link or element (including open Shadow DOM) and return the diff |
-| `vein type <@eN> <text> [--approve] [--json]` | Type into an editable input (refuses non-editable targets) |
+| `vein click <@eN> \| --xy X,Y [--approve] [--json]` | Real browser click (`isTrusted: true`) on a ref, shadow DOM, iframe/OOPIF, or canvas coordinates |
+| `vein hover <@eN> \| --xy X,Y [--json]` | Real mouse hover (`isTrusted: true`) to trigger menus/tooltips |
+| `vein type <@eN> <text> [--approve] [--json]` | Real keyboard/text input into inputs, textareas, and `[contenteditable]` editors |
+| `vein upload <@eN> <FILE_PATH> [--approve] [--json]` | Attach a local file to `<input type="file">` via `DOM.setFileInputFiles` |
+| `vein downloads [--profile NAME] [--json]` | List completed downloads saved in the active profile's download directory |
 | `vein select <@eN> <option> [--approve] [--json]` | Choose an option in a `<select>` dropdown by value or label |
 | `vein scroll [down\|up\|top\|bottom] [--px N] [--json]` | Scroll the active page and return the diff |
 | `vein press <key> [@eN] [--approve]` | Dispatch a key press (e.g. `Enter`) |
@@ -233,14 +236,16 @@ Add `vein` to any MCP client config:
 }
 ```
 
-### Exposed tools (19)
+### Exposed tools (21)
 
 | Tool | Description |
 |---|---|
 | `vein_open` | Open a URL via `auto`, `fast`, or `chrome` lane (auto-escalates SPAs) with safety filtering and `@eN` map |
 | `vein_map` | Return the latest compact `@eN` page map for a session |
 | `vein_diff` | Return the structural diff from the most recent step |
-| `vein_act` | Run `click`, `type`, `press`, `select`, or `webmcp` with risk gating and diff output |
+| `vein_act` | Run `click`, `hover`, `type`, `press`, `select`, or `webmcp` (real `isTrusted` input; supports `xy:X,Y`) with risk gating |
+| `vein_upload` | Attach a local file to an `<input type="file">` element via `DOM.setFileInputFiles` |
+| `vein_downloads` | List completed downloads saved in the active profile's download directory |
 | `vein_scroll` | Scroll the active page `down`, `up`, `top`, or `bottom` |
 | `vein_wait` | Wait for a CSS selector or text string to appear (including open Shadow DOM) |
 | `vein_screenshot` | Return a PNG screenshot as an MCP image block (optionally writes to `path`) |
@@ -268,6 +273,7 @@ Add `vein` to any MCP client config:
 | `VEIN_CDP_PORT` | `9222–9299` (Chrome) / `9322–9399` (Lightpanda) | Port used for local auto-start |
 | `VEIN_CHROME_BIN` | auto-detect | Custom path to Chrome, Chromium, Brave, or Edge |
 | `VEIN_LIGHTPANDA_BIN` | auto-detect | Custom path to the `lightpanda` binary |
+| `VEIN_DOWNLOAD_DIR` | `~/.vein/downloads/<profile>` | Custom folder for browser downloads |
 | `VEIN_NO_AUTOSTART` | unset | Set non-empty to fail instead of auto-launching a browser |
 
 ## Status & security note
