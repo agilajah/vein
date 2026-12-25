@@ -46,6 +46,28 @@ test "cdp wait probe js and screenshot extractor work" {
     assert b64 == "iVBORw0KGgo="
 }
 
+test "profile helpers, shadow dom js, scroll and select actions work" {
+    assert sanitize_profile_name("Work Profile!") == "workprofile"
+    assert sanitize_profile_name("  ") == "default"
+    assert profile_default_port("default") == 9222u16
+    let p_work = profile_default_port("work")
+    assert p_work >= 9223u16 && p_work <= 9299u16
+    assert profile_default_port("work") == p_work
+
+    let insp = cdp_inspector_js()
+    assert insp.contains("shadowRoot")
+    assert insp.contains("shadow::")
+
+    let scr = cdp_action_js("scroll", "down", "500")
+    assert scr.contains("scrollBy")
+    assert scr.contains("500")
+
+    let sel = cdp_action_js("select", "shadow::#host >> #plan", "Pro")
+    assert sel.contains("resolveSel")
+    assert sel.contains("SELECT")
+    assert sel.contains("Pro")
+}
+
 test "cdp snapshot decode assigns refs and runs safety scan" {
     let payload = """
     {

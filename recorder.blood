@@ -63,6 +63,10 @@ pub fn init_schema() needs { sql.Db } fails { sql.Error } {
             created_at_ms INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_vein_steps_session_seq ON vein_steps(session_id, seq);
+        CREATE TABLE IF NOT EXISTS vein_session_state (
+            session_id TEXT PRIMARY KEY,
+            active_tab_id TEXT NOT NULL
+        );
     """)?
 }
 
@@ -143,6 +147,14 @@ pub fn list_steps(session_id: str) -> Vec<StepRecord> needs { sql.Db } fails { s
 
 pub fn get_step(session_id: str, seq: i64) -> Option<StepRecord> needs { sql.Db } fails { sql.Error } {
     sql"SELECT id, session_id, seq, action_kind, target, value, url, title, lane, risk, approved, snapshot_json, diff_json, warnings_json, created_at_ms FROM vein_steps WHERE session_id = $session_id AND seq = $seq LIMIT 1".query_opt<StepRecord>()?
+}
+
+pub fn get_active_tab_id(session_id: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT active_tab_id FROM vein_session_state WHERE session_id = $session_id LIMIT 1".scalar_opt<str>()?
+}
+
+pub fn set_active_tab_id(session_id: str, tab_id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO vein_session_state(session_id, active_tab_id) VALUES($session_id, $tab_id) ON CONFLICT(session_id) DO UPDATE SET active_tab_id = excluded.active_tab_id".exec()?
 }
 
 pub fn render_replay_text(steps: [StepRecord]) -> str {

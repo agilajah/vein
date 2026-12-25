@@ -53,5 +53,11 @@ test "flight recorder persists sessions, steps, diffs, and policy updates" {
         let ses2 = ensure_session("ses-1", "fast", default_policy())?
         let decoded = decode_policy_or_default(ses2.policy_json)
         assert decoded.read_only
+
+        assert get_active_tab_id("ses-1")? is .None
+        set_active_tab_id("ses-1", "TAB-ABC123")?
+        assert get_active_tab_id("ses-1")? == .Some("TAB-ABC123")
+        set_active_tab_id("ses-1", "TAB-DEF456")?
+        assert get_active_tab_id("ses-1")? == .Some("TAB-DEF456")
     }
 }

@@ -30,6 +30,13 @@ priv struct McpActArgs {
 }
 
 @derive(std.Json)
+priv struct McpScrollArgs {
+    pub session_id: str = "default"
+    pub direction: str = "down"
+    pub pixels: u64 = 600u64
+}
+
+@derive(std.Json)
 priv struct McpWaitArgs {
     pub session_id: str = "default"
     pub target: str = ""
@@ -40,6 +47,18 @@ priv struct McpWaitArgs {
 priv struct McpScreenshotArgs {
     pub session_id: str = "default"
     pub path: str = ""
+}
+
+@derive(std.Json)
+priv struct McpTabNewArgs {
+    pub session_id: str = "default"
+    pub url: str = "about:blank"
+}
+
+@derive(std.Json)
+priv struct McpTabIdArgs {
+    pub session_id: str = "default"
+    pub tab_id: str = ""
 }
 
 @derive(std.Json)
@@ -63,15 +82,26 @@ priv struct McpPolicyArgs {
     pub blocked_domains: Option<Vec<str>> = .None
 }
 
+pub struct McpServerOpts {
+    pub cdp_url: Option<str> = .None
+    pub auto_start: bool = false
+    pub profile: str = "default"
+    pub headed: bool = false
+}
+
 pub fn mcp_tools_array_json() -> str {
     let tools: Vec<str> = [
-        "{\"name\":\"vein_open\",\"description\":\"Open a URL using the hybrid Fast/Chrome lane with safety filtering and compact @eN page map.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"session_id\":{\"type\":\"string\"},\"lane\":{\"type\":\"string\",\"enum\":[\"auto\",\"fast\",\"chrome\"]},\"allow_private_ips\":{\"type\":\"boolean\"},\"include_text\":{\"type\":\"boolean\"}},\"required\":[\"url\"]}}",
+        "{\"name\":\"vein_open\",\"description\":\"Open a URL using the hybrid Fast/Chrome lane (auto-escalates JS apps to Chrome) with safety filtering and compact @eN page map.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"session_id\":{\"type\":\"string\"},\"lane\":{\"type\":\"string\",\"enum\":[\"auto\",\"fast\",\"chrome\"]},\"allow_private_ips\":{\"type\":\"boolean\"},\"include_text\":{\"type\":\"boolean\"}},\"required\":[\"url\"]}}",
         "{\"name\":\"vein_map\",\"description\":\"Return the latest compact @eN interactive page map for a session.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"include_text\":{\"type\":\"boolean\"}}}}",
         "{\"name\":\"vein_diff\",\"description\":\"Return the structural diff from the most recent step in a session.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"}}}}",
-        "{\"name\":\"vein_act\",\"description\":\"Perform click, type, press, or webmcp action on a target ref or tool with risk gating and diff output.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"action\":{\"type\":\"string\",\"enum\":[\"click\",\"type\",\"press\",\"webmcp\"]},\"target\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"},\"approved\":{\"type\":\"boolean\"}},\"required\":[\"action\"]}}",
-        "{\"name\":\"vein_wait\",\"description\":\"Wait until a CSS selector becomes visible or text appears on the active Chrome page, then return the diff.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"target\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"}},\"required\":[\"target\"]}}",
+        "{\"name\":\"vein_act\",\"description\":\"Perform click, type, press, select, or webmcp action on a target ref or tool with risk gating and diff output.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"action\":{\"type\":\"string\",\"enum\":[\"click\",\"type\",\"press\",\"select\",\"webmcp\"]},\"target\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"},\"approved\":{\"type\":\"boolean\"}},\"required\":[\"action\"]}}",
+        "{\"name\":\"vein_scroll\",\"description\":\"Scroll the active Chrome page down, up, top, or bottom and return the diff.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"direction\":{\"type\":\"string\",\"enum\":[\"down\",\"up\",\"top\",\"bottom\"]},\"pixels\":{\"type\":\"integer\"}}}}",
+        "{\"name\":\"vein_wait\",\"description\":\"Wait until a CSS selector becomes visible or text appears on the active Chrome page (including open Shadow DOM), then return the diff.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"target\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"}},\"required\":[\"target\"]}}",
         "{\"name\":\"vein_screenshot\",\"description\":\"Capture a PNG screenshot from the active Chrome tab (returns MCP image block, optionally saves to path).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}}}}",
         "{\"name\":\"vein_tabs\",\"description\":\"List open Chrome page tabs on the configured CDP endpoint.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}",
+        "{\"name\":\"vein_tab_new\",\"description\":\"Open a new Chrome tab, switch the session to it, and return its @eN map.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"}}}}",
+        "{\"name\":\"vein_tab_switch\",\"description\":\"Switch the session to another open Chrome tab by ID or prefix.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"tab_id\":{\"type\":\"string\"}},\"required\":[\"tab_id\"]}}",
+        "{\"name\":\"vein_tab_close\",\"description\":\"Close an open Chrome tab by ID or prefix.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"tab_id\":{\"type\":\"string\"}},\"required\":[\"tab_id\"]}}",
         "{\"name\":\"vein_webmcp\",\"description\":\"List WebMCP tools detected on the active page in a session.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"}}}}",
         "{\"name\":\"vein_replay\",\"description\":\"Inspect recorded steps and snapshots from the SQLite flight recorder.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"step\":{\"type\":\"integer\"}}}}",
         "{\"name\":\"vein_policy\",\"description\":\"View or update safety policy rules (read-only, approval gate, private IP block, domain allow/block lists).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"read_only\":{\"type\":\"boolean\"},\"require_approval_for_high_risk\":{\"type\":\"boolean\"},\"block_private_ips\":{\"type\":\"boolean\"},\"allowed_domains\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"blocked_domains\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}}",
@@ -132,17 +162,15 @@ priv fn extract_tool_args_json(cur: std.json.Cursor) -> str {
 priv fn maybe_autostart_for_mcp(
     name: str,
     args_json: str,
-    cdp_url_opt: Option<str>,
-    auto_start: bool,
-    headed: bool,
+    opts: McpServerOpts,
 ) -> Result<Option<str>, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
-    if cdp_url_opt is .Some(_) {
-        return .Ok(cdp_url_opt.clone())
+    if opts.cdp_url is .Some(_) {
+        return .Ok(opts.cdp_url.clone())
     }
-    if !auto_start {
+    if !opts.auto_start {
         return .Ok(.None)
     }
-    let need_chrome = if name == "vein_wait" || name == "vein_screenshot" || name == "vein_tabs" {
+    let need_chrome = if name == "vein_wait" || name == "vein_scroll" || name == "vein_screenshot" || name == "vein_tabs" || name == "vein_tab_new" || name == "vein_tab_switch" || name == "vein_tab_close" {
         true
     } else if name == "vein_open" {
         let args = std.json.decode<McpOpenArgs>(args_json) ?? McpOpenArgs {}
@@ -150,14 +178,14 @@ priv fn maybe_autostart_for_mcp(
     } else if name == "vein_act" {
         let args = std.json.decode<McpActArgs>(args_json) ?? McpActArgs {}
         let a = ascii_lower(args.action)
-        a == "type" || a == "press" || a == "webmcp"
+        a == "type" || a == "press" || a == "select" || a == "scroll" || a == "webmcp"
     } else {
         false
     }
     if !need_chrome {
         return .Ok(.None)
     }
-    match (try resolve_or_autostart_cdp(.None, headed)) {
+    match (try resolve_or_autostart_cdp_profile(.None, opts.profile, opts.headed)) {
         .Ok(url) => .Ok(.Some(url))
         .Err(e) => .Err(e.message)
     }
@@ -166,15 +194,22 @@ priv fn maybe_autostart_for_mcp(
 pub fn handle_mcp_tool_warm(
     name: str,
     args_json: str,
-    cdp_url_opt: Option<str>,
+    eff_cdp: Option<str>,
+    opts: McpServerOpts,
     move warm_cdp: Option<CdpSession>,
-) -> (str, Option<CdpSession>) needs { sql.Db, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup } {
+) -> (str, Option<CdpSession>) needs { std.sys.Env, std.sys.Process, sql.Db, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup } {
     if name == "vein_open" {
         let args = std.json.decode<McpOpenArgs>(args_json) ?? McpOpenArgs {}
         if args.url.is_empty() {
             return (mcp_text_result("missing required argument: url", true), move warm_cdp)
         }
-        let (res, next_warm) = open_url_warm(args.session_id, args.url, args.lane, cdp_url_opt, args.allow_private_ips, args.include_text, move warm_cdp)
+        let open_opts = OpenCdpOpts {
+            cdp_url: eff_cdp.clone(),
+            auto_start: opts.auto_start,
+            profile: opts.profile.clone(),
+            headed: opts.headed,
+        }
+        let (res, next_warm) = open_url_warm(args.session_id, args.url, args.lane, open_opts, args.allow_private_ips, args.include_text, move warm_cdp)
         return (mcp_text_result(render_action_result(res, true), !res.ok), move next_warm)
     }
     if name == "vein_map" {
@@ -205,7 +240,13 @@ pub fn handle_mcp_tool_warm(
         if args.action.is_empty() {
             return (mcp_text_result("missing required argument: action", true), move warm_cdp)
         }
-        let (res, next_warm) = perform_action_warm(args.session_id, args.action, args.target, args.value, args.approved, cdp_url_opt, move warm_cdp)
+        let (res, next_warm) = perform_action_warm(args.session_id, args.action, args.target, args.value, args.approved, eff_cdp, move warm_cdp)
+        return (mcp_text_result(render_action_result(res, false), !res.ok), move next_warm)
+    }
+    if name == "vein_scroll" {
+        let args = std.json.decode<McpScrollArgs>(args_json) ?? McpScrollArgs {}
+        let px = if args.pixels == 0 { 600u64 } else { args.pixels }
+        let (res, next_warm) = perform_action_warm(args.session_id, "scroll", args.direction, "$px", false, eff_cdp, move warm_cdp)
         return (mcp_text_result(render_action_result(res, false), !res.ok), move next_warm)
     }
     if name == "vein_wait" {
@@ -213,12 +254,12 @@ pub fn handle_mcp_tool_warm(
         if args.target.is_empty() {
             return (mcp_text_result("missing required argument: target", true), move warm_cdp)
         }
-        let (res, next_warm) = wait_for_warm(args.session_id, args.target, args.timeout_ms, cdp_url_opt, move warm_cdp)
+        let (res, next_warm) = wait_for_warm(args.session_id, args.target, args.timeout_ms, eff_cdp, move warm_cdp)
         return (mcp_text_result(render_action_result(res, false), !res.ok), move next_warm)
     }
     if name == "vein_screenshot" {
         let args = std.json.decode<McpScreenshotArgs>(args_json) ?? McpScreenshotArgs {}
-        let (shot_res, next_warm) = screenshot_warm(cdp_url_opt, move warm_cdp)
+        let (shot_res, next_warm) = screenshot_warm(args.session_id, eff_cdp, move warm_cdp)
         match shot_res {
             .Ok(b64) => {
                 if !args.path.is_empty() {
@@ -238,13 +279,34 @@ pub fn handle_mcp_tool_warm(
         }
     }
     if name == "vein_tabs" {
-        let .Some(cdp_base) = cdp_url_opt else {
+        let .Some(cdp_base) = eff_cdp else {
             return (mcp_text_result("vein_tabs requires --cdp URL", true), move warm_cdp)
         }
         match (try cdp_list_tabs(cdp_base)) {
             .Ok(tabs) => return (mcp_text_result(std.json.encode<Vec<TabInfo>>(tabs), false), move warm_cdp)
             .Err(e) => return (mcp_text_result(e.message, true), move warm_cdp)
         }
+    }
+    if name == "vein_tab_new" {
+        let args = std.json.decode<McpTabNewArgs>(args_json) ?? McpTabNewArgs {}
+        let (res, next_warm) = tab_new_warm(args.session_id, args.url, eff_cdp, move warm_cdp)
+        return (mcp_text_result(render_action_result(res, true), !res.ok), move next_warm)
+    }
+    if name == "vein_tab_switch" {
+        let args = std.json.decode<McpTabIdArgs>(args_json) ?? McpTabIdArgs {}
+        if args.tab_id.is_empty() {
+            return (mcp_text_result("missing required argument: tab_id", true), move warm_cdp)
+        }
+        let (res, next_warm) = tab_switch_warm(args.session_id, args.tab_id, eff_cdp, move warm_cdp)
+        return (mcp_text_result(render_action_result(res, true), !res.ok), move next_warm)
+    }
+    if name == "vein_tab_close" {
+        let args = std.json.decode<McpTabIdArgs>(args_json) ?? McpTabIdArgs {}
+        if args.tab_id.is_empty() {
+            return (mcp_text_result("missing required argument: tab_id", true), move warm_cdp)
+        }
+        let (res, next_warm) = tab_close_warm(args.session_id, args.tab_id, eff_cdp, move warm_cdp)
+        return (mcp_text_result(render_action_result(res, false), !res.ok), move next_warm)
     }
     if name == "vein_webmcp" {
         let args = std.json.decode<McpWebMcpArgs>(args_json) ?? McpWebMcpArgs {}
@@ -289,9 +351,7 @@ pub fn handle_mcp_tool_warm(
 
 pub fn handle_mcp_line_warm(
     line: str,
-    cdp_url_opt: Option<str>,
-    auto_start: bool,
-    headed: bool,
+    opts: McpServerOpts,
     move warm_cdp: Option<CdpSession>,
 ) -> (Option<str>, Option<CdpSession>) needs { std.sys.Env, std.sys.Process, sql.Db, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup } {
     let trimmed = line.trim()
@@ -327,11 +387,11 @@ pub fn handle_mcp_line_warm(
             return (.Some(mcp_rpc_err(id_raw, -32602, "invalid params: missing tool name")), move warm_cdp)
         }
         let args_json = extract_tool_args_json(cur)
-        let eff_cdp = match maybe_autostart_for_mcp(tname, args_json, cdp_url_opt, auto_start, headed) {
+        let eff_cdp = match maybe_autostart_for_mcp(tname, args_json, opts) {
             .Ok(c) => c
             .Err(msg) => return (.Some(mcp_rpc_ok(id_raw, mcp_text_result(msg, true))), move warm_cdp)
         }
-        let (tool_res, next_warm) = handle_mcp_tool_warm(tname, args_json, eff_cdp, move warm_cdp)
+        let (tool_res, next_warm) = handle_mcp_tool_warm(tname, args_json, eff_cdp, opts, move warm_cdp)
         return (.Some(mcp_rpc_ok(id_raw, tool_res)), move next_warm)
     }
     (.Some(mcp_rpc_err(id_raw, -32601, "method not found: $method")), move warm_cdp)
@@ -341,15 +401,14 @@ priv fn handle_mcp_line(
     line: str,
     cdp_url_opt: Option<str>,
 ) -> Option<str> needs { std.sys.Env, std.sys.Process, sql.Db, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup } {
-    let (reply, warm) = handle_mcp_line_warm(line, cdp_url_opt, false, false, .None)
+    let opts = McpServerOpts { cdp_url: cdp_url_opt.clone(), auto_start: false, profile: "default", headed: false }
+    let (reply, warm) = handle_mcp_line_warm(line, opts, .None)
     close_optional_cdp(move warm)
     reply
 }
 
 pub fn run_mcp_stdio(
-    cdp_url_opt: Option<str>,
-    auto_start: bool,
-    headed: bool,
+    opts: McpServerOpts,
 ) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs, sql.Db, http.Client, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup } {
     let chunk = std.bytes.Bytes.with_capacity(65536)
     let pending = std.bytes.Bytes.new()
@@ -362,7 +421,7 @@ pub fn run_mcp_stdio(
         if n == 0 {
             let tail = pending.to_str() ?? ""
             if !tail.trim().is_empty() {
-                let (reply_opt, nw) = handle_mcp_line_warm(tail, cdp_url_opt, auto_start, headed, move warm_cdp)
+                let (reply_opt, nw) = handle_mcp_line_warm(tail, opts, move warm_cdp)
                 warm_cdp = move nw
                 if reply_opt is .Some(reply) {
                     let line_out = "$reply\n"
@@ -384,7 +443,7 @@ pub fn run_mcp_stdio(
             let rest_s = rest_v.to_owned()
             pending.clear()
             pending.push_str(rest_s)
-            let (reply_opt, nw) = handle_mcp_line_warm(line_s, cdp_url_opt, auto_start, headed, move warm_cdp)
+            let (reply_opt, nw) = handle_mcp_line_warm(line_s, opts, move warm_cdp)
             warm_cdp = move nw
             if reply_opt is .Some(reply) {
                 let line_out = "$reply\n"

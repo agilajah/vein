@@ -2,6 +2,7 @@ namespace vein
 
 priv struct CliOpts {
     session: str = "default"
+    profile: str = ""
     lane: str = "auto"
     cdp: Option<str> = .None
     db_path: str = ""
@@ -16,7 +17,8 @@ priv struct CliOpts {
     blocked_domains: Vec<str> = []
     step_num: Option<i64> = .None
     timeout_ms: u64 = 5_000u64
-    port: u16 = 9222u16
+    scroll_px: u64 = 600u64
+    port: u16 = 0u16
     positionals: Vec<str> = []
 }
 
@@ -30,6 +32,18 @@ priv fn default_db_path() -> str needs { std.sys.Env } {
     "$home/.vein/sessions.db"
 }
 
+priv fn resolve_profile(raw: str) -> str needs { std.sys.Env } {
+    if !raw.is_empty() {
+        return sanitize_profile_name(raw)
+    }
+    if std.sys.Env.var("VEIN_PROFILE") is .Some(p) {
+        if !p.is_empty() {
+            return sanitize_profile_name(p)
+        }
+    }
+    "default"
+}
+
 priv fn parse_cli_opts(args: [str], start: u64) -> CliOpts {
     let opts = CliOpts {}
     let i = start
@@ -37,6 +51,9 @@ priv fn parse_cli_opts(args: [str], start: u64) -> CliOpts {
         let a = args[i]
         if a == "--session" && i + 1 < args.len() {
             opts.session = args[i + 1].clone()
+            i += 2
+        } else if a == "--profile" && i + 1 < args.len() {
+            opts.profile = args[i + 1].clone()
             i += 2
         } else if a == "--lane" && i + 1 < args.len() {
             opts.lane = args[i + 1].clone()
@@ -59,6 +76,14 @@ priv fn parse_cli_opts(args: [str], start: u64) -> CliOpts {
             let t_opt: Option<u64> = try std.num.parse_u64(args[i + 1])
             if t_opt is .Some(ms) {
                 opts.timeout_ms = ms
+            }
+            i += 2
+        } else if a == "--px" && i + 1 < args.len() {
+            let px_opt: Option<u64> = try std.num.parse_u64(args[i + 1])
+            if px_opt is .Some(px) {
+                if px > 0 {
+                    opts.scroll_px = px
+                }
             }
             i += 2
         } else if a == "--step" && i + 1 < args.len() {
@@ -111,21 +136,24 @@ priv fn print_help() needs { std.sys.Stdio } {
     vein 0.1.0 — hybrid agentic browser engine
 
     Usage:
-      vein open <url> [--session ID] [--lane auto|fast|chrome] [--cdp URL] [--allow-private] [--text] [--json] [--db PATH]
+      vein open <url> [--session ID] [--profile NAME] [--lane auto|fast|chrome] [--cdp URL] [--allow-private] [--text] [--json] [--db PATH]
       vein map [--session ID] [--text] [--json] [--db PATH]
       vein diff [--session ID] [--json] [--db PATH]
-      vein click <@eN> [--session ID] [--approve] [--cdp URL] [--json] [--db PATH]
-      vein type <@eN> <text> [--session ID] [--approve] [--cdp URL] [--json] [--db PATH]
-      vein press <key> [@eN] [--session ID] [--cdp URL] [--approve] [--db PATH]
-      vein wait <selector-or-text> [--timeout MS] [--session ID] [--cdp URL] [--json] [--db PATH]
-      vein screenshot [OUT_PATH] [--cdp URL]
-      vein tabs [--cdp URL] [--json]
-      vein webmcp [call <tool> <json_args>] [--session ID] [--approve] [--cdp URL] [--db PATH]
+      vein click <@eN> [--session ID] [--profile NAME] [--approve] [--cdp URL] [--json] [--db PATH]
+      vein type <@eN> <text> [--session ID] [--profile NAME] [--approve] [--cdp URL] [--json] [--db PATH]
+      vein select <@eN> <option> [--session ID] [--profile NAME] [--approve] [--cdp URL] [--json] [--db PATH]
+      vein scroll [down|up|top|bottom] [--px N] [--session ID] [--profile NAME] [--cdp URL] [--json] [--db PATH]
+      vein press <key> [@eN] [--session ID] [--profile NAME] [--cdp URL] [--approve] [--db PATH]
+      vein wait <selector-or-text> [--timeout MS] [--session ID] [--profile NAME] [--cdp URL] [--json] [--db PATH]
+      vein screenshot [OUT_PATH] [--session ID] [--profile NAME] [--cdp URL]
+      vein tabs [--session ID] [--profile NAME] [--cdp URL] [--json] [--db PATH]
+      vein tab new [url] | switch <tab_id> | close <tab_id> [--session ID] [--profile NAME] [--cdp URL] [--json] [--db PATH]
+      vein webmcp [call <tool> <json_args>] [--session ID] [--profile NAME] [--approve] [--cdp URL] [--db PATH]
       vein policy [--session ID] [--read-only] [--allow-domain D] [--block-domain D] [--allow-private] [--db PATH]
       vein replay [--session ID] [--step N] [--db PATH]
       vein sessions [--db PATH]
-      vein chrome start [--port 9222] [--headed]
-      vein mcp [--cdp URL] [--db PATH]
+      vein chrome start [--profile NAME] [--port N] [--headed]
+      vein mcp [--profile NAME] [--cdp URL] [--headed]
       vein help | --version
     """)
 }
@@ -143,89 +171,21 @@ pub fn main() -> u8 {
         }
         let cmd = args[0]
         let opts = parse_cli_opts(args.view_of(), 1)
+        let profile = resolve_profile(opts.profile)
         let db_path = if opts.db_path.is_empty() { default_db_path() } else { opts.db_path.clone() }
 
         if cmd == "chrome" {
             if opts.positionals.len() == 0 || opts.positionals[0] != "start" {
-                std.sys.Stdio.eprintln("usage: vein chrome start [--port 9222] [--headed]")
+                std.sys.Stdio.eprintln("usage: vein chrome start [--profile NAME] [--port N] [--headed]")
                 return 2u8
             }
+            let port = if opts.port > 0u16 { opts.port } else { profile_default_port(profile) }
             let home = std.sys.Env.var("HOME") ?? "/tmp"
-            let profile_dir = "$home/.vein/chrome-${opts.port}"
+            let profile_dir = "$home/.vein/profiles/$profile"
             provide { http.DnsLookup } {
-                match (try launch_chrome_daemon(opts.port, opts.headed, profile_dir)) {
+                match (try launch_chrome_daemon(port, opts.headed, profile_dir)) {
                     .Ok(pid) => {
-                        println_out("Chrome CDP ready at http://127.0.0.1:${opts.port} (pid $pid)")
-                        return 0u8
-                    }
-                    .Err(e) => {
-                        std.sys.Stdio.eprintln("vein: ${e.message}")
-                        return 1u8
-                    }
-                }
-            }
-        }
-
-        if cmd == "screenshot" {
-            let out_path = if opts.positionals.len() > 0 { opts.positionals[0].clone() } else { "vein-screenshot.png" }
-            provide { http.DnsLookup } {
-                let cdp_base = match (try resolve_or_autostart_cdp(opts.cdp, opts.headed)) {
-                    .Ok(u) => u
-                    .Err(e) => {
-                        std.sys.Stdio.eprintln("vein: ${e.message}")
-                        return 1u8
-                    }
-                }
-                match (try cdp_capture_screenshot_b64(cdp_base)) {
-                    .Ok(b64) => {
-                        match (try std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), std.enc.Base64.Standard)) {
-                            .Ok(bytes) => {
-                                let size = bytes.len()
-                                match (try std.sys.Fs.write(out_path, bytes)) {
-                                    .Ok(_) => {
-                                        println_out("Saved screenshot to $out_path ($size bytes)")
-                                        return 0u8
-                                    }
-                                    .Err(io_err) => {
-                                        std.sys.Stdio.eprintln("vein: failed to write $out_path (${io_err.path})")
-                                        return 1u8
-                                    }
-                                }
-                            }
-                            .Err(_) => {
-                                std.sys.Stdio.eprintln("vein: failed to decode PNG base64")
-                                return 1u8
-                            }
-                        }
-                    }
-                    .Err(e) => {
-                        std.sys.Stdio.eprintln("vein: ${e.message}")
-                        return 1u8
-                    }
-                }
-            }
-        }
-
-        if cmd == "tabs" {
-            provide { http.DnsLookup } {
-                let cdp_base = match (try resolve_or_autostart_cdp(opts.cdp, opts.headed)) {
-                    .Ok(u) => u
-                    .Err(e) => {
-                        std.sys.Stdio.eprintln("vein: ${e.message}")
-                        return 1u8
-                    }
-                }
-                match (try cdp_list_tabs(cdp_base)) {
-                    .Ok(tabs) => {
-                        if opts.json_out {
-                            println_out(std.json.encode<Vec<TabInfo>>(tabs))
-                        } else if tabs.len() == 0 {
-                            println_out("No open page tabs.")
-                        } else {
-                            for t in tabs {
-                                println_out("${t.id}  ${t.url}  (\"${t.title}\")")
-                            }
-                        }
+                        println_out("Chrome CDP ready at http://127.0.0.1:$port (pid $pid, profile $profile)")
                         return 0u8
                     }
                     .Err(e) => {
@@ -252,26 +212,153 @@ pub fn main() -> u8 {
             provide { http.DnsLookup, http.ClientFetch(http_cfg), sql.sqlite.Open(db_path, sql_opts) } {
                 init_schema()?
                 if cmd == "mcp" {
-                    let auto_start = opts.cdp.is_none()
-                    return run_mcp_stdio(opts.cdp, auto_start, opts.headed)
+                    let mcp_opts = McpServerOpts {
+                        cdp_url: opts.cdp,
+                        auto_start: opts.cdp.is_none(),
+                        profile: profile,
+                        headed: opts.headed,
+                    }
+                    return run_mcp_stdio(mcp_opts)
+                }
+                if cmd == "screenshot" {
+                    let out_path = if opts.positionals.len() > 0 { opts.positionals[0].clone() } else { "vein-screenshot.png" }
+                    let cdp_base = match (try resolve_or_autostart_cdp_profile(opts.cdp, profile, opts.headed)) {
+                        .Ok(u) => u
+                        .Err(e) => {
+                            std.sys.Stdio.eprintln("vein: ${e.message}")
+                            return 1u8
+                        }
+                    }
+                    let (shot_res, warm) = screenshot_warm(opts.session, .Some(cdp_base), .None)
+                    close_optional_cdp(move warm)
+                    match shot_res {
+                        .Ok(b64) => {
+                            match (try std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), std.enc.Base64.Standard)) {
+                                .Ok(bytes) => {
+                                    let size = bytes.len()
+                                    match (try std.sys.Fs.write(out_path, bytes)) {
+                                        .Ok(_) => {
+                                            println_out("Saved screenshot to $out_path ($size bytes)")
+                                            return 0u8
+                                        }
+                                        .Err(io_err) => {
+                                            std.sys.Stdio.eprintln("vein: failed to write $out_path (${io_err.path})")
+                                            return 1u8
+                                        }
+                                    }
+                                }
+                                .Err(_) => {
+                                    std.sys.Stdio.eprintln("vein: failed to decode PNG base64")
+                                    return 1u8
+                                }
+                            }
+                        }
+                        .Err(msg) => {
+                            std.sys.Stdio.eprintln("vein: $msg")
+                            return 1u8
+                        }
+                    }
+                }
+                if cmd == "tabs" {
+                    let cdp_base = match (try resolve_or_autostart_cdp_profile(opts.cdp, profile, opts.headed)) {
+                        .Ok(u) => u
+                        .Err(e) => {
+                            std.sys.Stdio.eprintln("vein: ${e.message}")
+                            return 1u8
+                        }
+                    }
+                    let active_id: Option<str> = match (try get_active_tab_id(opts.session)) { .Ok(o) => o, .Err(_) => .None }
+                    match (try cdp_list_tabs(cdp_base)) {
+                        .Ok(tabs) => {
+                            if opts.json_out {
+                                println_out(std.json.encode<Vec<TabInfo>>(tabs))
+                            } else if tabs.len() == 0 {
+                                println_out("No open page tabs.")
+                            } else {
+                                for t in tabs {
+                                    let mark = match active_id {
+                                        .Some(aid) => if !aid.is_empty() && t.id == aid { "* " } else { "  " }
+                                        .None => "  "
+                                    }
+                                    println_out("$mark${t.id}  ${t.url}  (\"${t.title}\")")
+                                }
+                            }
+                            return 0u8
+                        }
+                        .Err(e) => {
+                            std.sys.Stdio.eprintln("vein: ${e.message}")
+                            return 1u8
+                        }
+                    }
+                }
+                if cmd == "tab" {
+                    if opts.positionals.len() == 0 {
+                        std.sys.Stdio.eprintln("usage: vein tab new [url] | switch <tab_id> | close <tab_id>")
+                        return 2u8
+                    }
+                    let sub = opts.positionals[0]
+                    let cdp_base = match (try resolve_or_autostart_cdp_profile(opts.cdp, profile, opts.headed)) {
+                        .Ok(u) => u
+                        .Err(e) => {
+                            std.sys.Stdio.eprintln("vein: ${e.message}")
+                            return 1u8
+                        }
+                    }
+                    if sub == "new" {
+                        let url = if opts.positionals.len() >= 2 { opts.positionals[1].clone() } else { "about:blank" }
+                        let (res, warm) = tab_new_warm(opts.session, url, .Some(cdp_base), .None)
+                        close_optional_cdp(move warm)
+                        if opts.json_out {
+                            println_out(std.json.encode<ActionResult>(res))
+                        } else {
+                            println_out(render_action_result(res, true))
+                        }
+                        return if res.ok { 0u8 } else { 1u8 }
+                    }
+                    if sub == "switch" {
+                        if opts.positionals.len() < 2 {
+                            std.sys.Stdio.eprintln("usage: vein tab switch <tab_id>")
+                            return 2u8
+                        }
+                        let (res, warm) = tab_switch_warm(opts.session, opts.positionals[1], .Some(cdp_base), .None)
+                        close_optional_cdp(move warm)
+                        if opts.json_out {
+                            println_out(std.json.encode<ActionResult>(res))
+                        } else {
+                            println_out(render_action_result(res, true))
+                        }
+                        return if res.ok { 0u8 } else { 1u8 }
+                    }
+                    if sub == "close" {
+                        if opts.positionals.len() < 2 {
+                            std.sys.Stdio.eprintln("usage: vein tab close <tab_id>")
+                            return 2u8
+                        }
+                        let (res, warm) = tab_close_warm(opts.session, opts.positionals[1], .Some(cdp_base), .None)
+                        close_optional_cdp(move warm)
+                        if opts.json_out {
+                            println_out(std.json.encode<ActionResult>(res))
+                        } else {
+                            println_out(render_action_result(res, false))
+                        }
+                        return if res.ok { 0u8 } else { 1u8 }
+                    }
+                    std.sys.Stdio.eprintln("usage: vein tab new [url] | switch <tab_id> | close <tab_id>")
+                    return 2u8
                 }
                 if cmd == "open" {
                     if opts.positionals.len() == 0 {
                         std.sys.Stdio.eprintln("usage: vein open <url>")
                         return 2u8
                     }
-                    let eff_cdp: Option<str> = if opts.cdp.is_none() && ascii_lower(opts.lane) == "chrome" {
-                        match (try resolve_or_autostart_cdp(.None, opts.headed)) {
-                            .Ok(u) => .Some(u)
-                            .Err(e) => {
-                                std.sys.Stdio.eprintln("vein: ${e.message}")
-                                return 1u8
-                            }
-                        }
-                    } else {
-                        opts.cdp
+                    let open_opts = OpenCdpOpts {
+                        cdp_url: opts.cdp,
+                        auto_start: opts.cdp.is_none(),
+                        profile: profile,
+                        headed: opts.headed,
                     }
-                    let res = open_url(opts.session, opts.positionals[0], opts.lane, eff_cdp, opts.allow_private, opts.include_text)
+                    let (res, warm) = open_url_warm(opts.session, opts.positionals[0], opts.lane, open_opts, opts.allow_private, opts.include_text, .None)
+                    close_optional_cdp(move warm)
                     if opts.json_out {
                         println_out(std.json.encode<ActionResult>(res))
                     } else {
@@ -324,7 +411,7 @@ pub fn main() -> u8 {
                             .None => false
                         }
                         if need_chrome {
-                            match (try resolve_or_autostart_cdp(.None, opts.headed)) {
+                            match (try resolve_or_autostart_cdp_profile(.None, profile, opts.headed)) {
                                 .Ok(u) => .Some(u)
                                 .Err(_) => .None
                             }
@@ -348,7 +435,7 @@ pub fn main() -> u8 {
                         return 2u8
                     }
                     let eff_cdp: Option<str> = if opts.cdp.is_none() {
-                        match (try resolve_or_autostart_cdp(.None, opts.headed)) {
+                        match (try resolve_or_autostart_cdp_profile(.None, profile, opts.headed)) {
                             .Ok(u) => .Some(u)
                             .Err(_) => .None
                         }
@@ -363,13 +450,51 @@ pub fn main() -> u8 {
                     }
                     return if res.ok { 0u8 } else { 1u8 }
                 }
+                if cmd == "select" {
+                    if opts.positionals.len() < 2 {
+                        std.sys.Stdio.eprintln("usage: vein select <@eN> <option>")
+                        return 2u8
+                    }
+                    let eff_cdp: Option<str> = if opts.cdp.is_none() {
+                        match (try resolve_or_autostart_cdp_profile(.None, profile, opts.headed)) {
+                            .Ok(u) => .Some(u)
+                            .Err(_) => .None
+                        }
+                    } else {
+                        opts.cdp
+                    }
+                    let res = perform_action(opts.session, "select", opts.positionals[0], opts.positionals[1], opts.approve, eff_cdp)
+                    if opts.json_out {
+                        println_out(std.json.encode<ActionResult>(res))
+                    } else {
+                        println_out(render_action_result(res, false))
+                    }
+                    return if res.ok { 0u8 } else { 1u8 }
+                }
+                if cmd == "scroll" {
+                    let dir = if opts.positionals.len() > 0 { opts.positionals[0].clone() } else { "down" }
+                    let eff_cdp: Option<str> = match (try resolve_or_autostart_cdp_profile(opts.cdp, profile, opts.headed)) {
+                        .Ok(u) => .Some(u)
+                        .Err(e) => {
+                            std.sys.Stdio.eprintln("vein: ${e.message}")
+                            return 1u8
+                        }
+                    }
+                    let res = perform_action(opts.session, "scroll", dir, "${opts.scroll_px}", false, eff_cdp)
+                    if opts.json_out {
+                        println_out(std.json.encode<ActionResult>(res))
+                    } else {
+                        println_out(render_action_result(res, false))
+                    }
+                    return if res.ok { 0u8 } else { 1u8 }
+                }
                 if cmd == "press" {
                     if opts.positionals.len() == 0 {
                         std.sys.Stdio.eprintln("usage: vein press <key> [@eN]")
                         return 2u8
                     }
                     let eff_cdp: Option<str> = if opts.cdp.is_none() {
-                        match (try resolve_or_autostart_cdp(.None, opts.headed)) {
+                        match (try resolve_or_autostart_cdp_profile(.None, profile, opts.headed)) {
                             .Ok(u) => .Some(u)
                             .Err(_) => .None
                         }
@@ -386,7 +511,7 @@ pub fn main() -> u8 {
                         std.sys.Stdio.eprintln("usage: vein wait <selector-or-text> [--timeout MS] [--cdp URL]")
                         return 2u8
                     }
-                    let eff_cdp: Option<str> = match (try resolve_or_autostart_cdp(opts.cdp, opts.headed)) {
+                    let eff_cdp: Option<str> = match (try resolve_or_autostart_cdp_profile(opts.cdp, profile, opts.headed)) {
                         .Ok(u) => .Some(u)
                         .Err(e) => {
                             std.sys.Stdio.eprintln("vein: ${e.message}")
@@ -405,7 +530,7 @@ pub fn main() -> u8 {
                 if cmd == "webmcp" {
                     if opts.positionals.len() >= 3 && opts.positionals[0] == "call" {
                         let eff_cdp: Option<str> = if opts.cdp.is_none() {
-                            match (try resolve_or_autostart_cdp(.None, opts.headed)) {
+                            match (try resolve_or_autostart_cdp_profile(.None, profile, opts.headed)) {
                                 .Ok(u) => .Some(u)
                                 .Err(_) => .None
                             }

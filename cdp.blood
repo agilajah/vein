@@ -25,6 +25,7 @@ pub linear struct CdpSession {
     priv next_id: u64
     pub base_url: str
     pub ws_url: str
+    pub tab_id: str
 }
 
 @derive(std.Json, Eq, Show)
@@ -63,6 +64,32 @@ priv struct CdpActionOutcome {
     pub ok: bool = false
     pub error: str = ""
     pub output: str = ""
+}
+
+pub fn sanitize_profile_name(raw: str) -> str {
+    let low = ascii_lower(raw.trim())
+    let out = std.bytes.Bytes.with_capacity(low.len())
+    for i in 0..low.len() {
+        let b = low.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if ok {
+            out.push_byte(b)
+        }
+    }
+    let clean = out.to_str() ?? ""
+    if clean.is_empty() { "default" } else { clean }
+}
+
+pub fn profile_default_port(profile: str) -> u16 {
+    let clean = sanitize_profile_name(profile)
+    if clean == "default" {
+        return 9222u16
+    }
+    let h: u64 = 5381u64
+    for i in 0..clean.len() {
+        h = (h * 33 + clean.byte(i).to_u64()) % 77u64
+    }
+    (9223u64 + h).to_u16()
 }
 
 pub fn build_cdp_command(id: u64, method: str, params_json: str) -> str {
@@ -220,48 +247,68 @@ pub fn cdp_inspector_js() -> str {
         return el.tagName.toLowerCase() + '[data-vein-idx="' + idx + '"]';
       };
       const q = 'a[href],button,input:not([type="hidden"]),textarea,select,[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="radio"],[role="tab"],[role="menuitem"],[role="searchbox"],[role="combobox"]';
-      const nodes = Array.from(document.querySelectorAll(q));
       const elements = [];
       let idx = 0;
-      for (const el of nodes) {
-        if (!isVisible(el)) continue;
-        idx++;
-        const tag = el.tagName.toLowerCase();
-        el.setAttribute('data-vein-idx', String(idx));
-        let role = (el.getAttribute('role') || '').toLowerCase();
-        if (!role) {
-          if (tag === 'a') role = 'link';
-          else if (tag === 'button') role = 'button';
-          else if (tag === 'textarea') role = 'textbox';
-          else if (tag === 'select') role = 'combobox';
-          else if (tag === 'input') {
-            const t = (el.type || 'text').toLowerCase();
-            if (t === 'submit' || t === 'button' || t === 'reset') role = 'button';
-            else if (t === 'checkbox') role = 'checkbox';
-            else if (t === 'radio') role = 'radio';
-            else if (t === 'search') role = 'searchbox';
-            else role = 'textbox';
+      const shadowTexts = [];
+      const hiddenTexts = [];
+      const walkRoot = (root, hostChain) => {
+        const nodes = root.querySelectorAll(q);
+        for (const el of nodes) {
+          if (elements.length >= 250) break;
+          if (!isVisible(el)) continue;
+          idx++;
+          const tag = el.tagName.toLowerCase();
+          el.setAttribute('data-vein-idx', String(idx));
+          let role = (el.getAttribute('role') || '').toLowerCase();
+          if (!role) {
+            if (tag === 'a') role = 'link';
+            else if (tag === 'button') role = 'button';
+            else if (tag === 'textarea') role = 'textbox';
+            else if (tag === 'select') role = 'combobox';
+            else if (tag === 'input') {
+              const t = (el.type || 'text').toLowerCase();
+              if (t === 'submit' || t === 'button' || t === 'reset') role = 'button';
+              else if (t === 'checkbox') role = 'checkbox';
+              else if (t === 'radio') role = 'radio';
+              else if (t === 'search') role = 'searchbox';
+              else role = 'textbox';
+            }
+          }
+          const localSel = mkSel(el, idx);
+          const selector = hostChain.length > 0 ? ('shadow::' + hostChain.concat([localSel]).join(' >> ')) : localSel;
+          const name = (el.getAttribute('aria-label') || el.getAttribute('placeholder') || (el.innerText || '') || el.value || el.getAttribute('name') || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
+          elements.push({
+            role,
+            name,
+            tag,
+            href: el.getAttribute('href') || '',
+            value: (el.value !== undefined && tag !== 'button') ? String(el.value).slice(0, 120) : '',
+            input_type: tag === 'input' ? String(el.type || 'text').toLowerCase() : '',
+            selector,
+            disabled: !!el.disabled
+          });
+        }
+        for (const h of root.querySelectorAll('[hidden],[aria-hidden="true"],[style*="display:none"],[style*="display: none"],[style*="opacity:0"],[style*="visibility:hidden"]')) {
+          hiddenTexts.push((h.textContent || '').toLowerCase());
+        }
+        for (const el of root.querySelectorAll('*')) {
+          if (el.shadowRoot && hostChain.length < 4) {
+            idx++;
+            el.setAttribute('data-vein-idx', String(idx));
+            const hSel = mkSel(el, idx);
+            const txt = (el.shadowRoot.textContent || '').replace(/\\s+/g, ' ').trim();
+            if (txt) shadowTexts.push(txt.slice(0, 400));
+            walkRoot(el.shadowRoot, hostChain.concat([hSel]));
           }
         }
-        const name = (el.getAttribute('aria-label') || el.getAttribute('placeholder') || (el.innerText || '') || el.value || el.getAttribute('name') || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
-        elements.push({
-          role,
-          name,
-          tag,
-          href: el.getAttribute('href') || '',
-          value: (el.value !== undefined && tag !== 'button') ? String(el.value).slice(0, 120) : '',
-          input_type: tag === 'input' ? String(el.type || 'text').toLowerCase() : '',
-          selector: mkSel(el, idx),
-          disabled: !!el.disabled
-        });
-        if (elements.length >= 250) break;
-      }
-      const hiddenSusp = Array.from(document.querySelectorAll('[hidden],[aria-hidden="true"],[style*="display:none"],[style*="display: none"],[style*="opacity:0"],[style*="visibility:hidden"]'))
-        .map(el => (el.textContent || '').toLowerCase()).join(' ');
+      };
+      walkRoot(document, []);
+      const hiddenSusp = hiddenTexts.join(' ');
       if (hiddenSusp.includes('ignore previous') || hiddenSusp.includes('system prompt') || hiddenSusp.includes('exfiltrate') || hiddenSusp.includes('disregard prior')) {
         warnings.push('hidden element contained suspicious instruction-like text and was stripped');
       }
-      const bodyText = ((document.body && document.body.innerText) || '').replace(/\\s+/g, ' ').trim().slice(0, 2000);
+      const baseText = ((document.body && document.body.innerText) || '').replace(/\\s+/g, ' ').trim();
+      const bodyText = (baseText + (shadowTexts.length ? (' ' + shadowTexts.join(' ')) : '')).trim().slice(0, 2000);
       return JSON.stringify({
         url: location.href,
         title: document.title || '',
@@ -280,8 +327,21 @@ pub fn cdp_wait_probe_js(target: str) -> str {
     (() => {
       const target = "$tgt";
       if (!target) return "ready";
+      const resolveSel = (sel) => {
+        if (!sel) return document.activeElement || document.body;
+        if (!sel.startsWith('shadow::')) return document.querySelector(sel);
+        const parts = sel.slice(8).split(' >> ');
+        let root = document;
+        let cur = null;
+        for (let i = 0; i < parts.length; i++) {
+          cur = root ? root.querySelector(parts[i]) : null;
+          if (!cur) return null;
+          if (i < parts.length - 1) root = cur.shadowRoot;
+        }
+        return cur;
+      };
       try {
-        const el = document.querySelector(target);
+        const el = resolveSel(target);
         if (el) {
           const cs = window.getComputedStyle(el);
           const r = el.getBoundingClientRect();
@@ -290,8 +350,18 @@ pub fn cdp_wait_probe_js(target: str) -> str {
           }
         }
       } catch (e) {}
-      const txt = (document.body && document.body.innerText) || "";
-      return txt.includes(target) ? "ready" : "pending";
+      const chunks = [(document.body && document.body.innerText) || ""];
+      const collect = (root, d) => {
+        if (d > 4) return;
+        for (const el of root.querySelectorAll('*')) {
+          if (el.shadowRoot) {
+            chunks.push(el.shadowRoot.textContent || "");
+            collect(el.shadowRoot, d + 1);
+          }
+        }
+      };
+      collect(document, 0);
+      return chunks.join(" ").includes(target) ? "ready" : "pending";
     })()
     """
 }
@@ -306,6 +376,30 @@ pub fn cdp_action_js(action: str, selector: str, value: str) -> str {
         const act = "$act";
         const sel = "$sel";
         const val = "$val";
+        const resolveSel = (s) => {
+          if (!s) return document.activeElement || document.body;
+          if (!s.startsWith('shadow::')) return document.querySelector(s);
+          const parts = s.slice(8).split(' >> ');
+          let root = document;
+          let cur = null;
+          for (let i = 0; i < parts.length; i++) {
+            cur = root ? root.querySelector(parts[i]) : null;
+            if (!cur) return null;
+            if (i < parts.length - 1) root = cur.shadowRoot;
+          }
+          return cur;
+        };
+        if (act === 'scroll') {
+          const dir = (sel || 'down').toLowerCase();
+          const px = parseInt(val || '600', 10) || 600;
+          if (dir === 'top') window.scrollTo(0, 0);
+          else if (dir === 'bottom') window.scrollTo(0, document.documentElement.scrollHeight);
+          else if (dir === 'up') window.scrollBy(0, -px);
+          else window.scrollBy(0, px);
+          await new Promise(r => requestAnimationFrame(() => setTimeout(r, 0)));
+          const maxY = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+          return JSON.stringify({ ok: true, error: '', output: 'scrolled ' + dir + ' (y=' + Math.round(window.scrollY) + '/' + Math.round(maxY) + ')' });
+        }
         if (act === 'webmcp') {
           const mc = navigator.modelContext;
           if (!mc) return JSON.stringify({ ok: false, error: 'navigator.modelContext unavailable', output: '' });
@@ -316,7 +410,7 @@ pub fn cdp_action_js(action: str, selector: str, value: str) -> str {
           else return JSON.stringify({ ok: false, error: 'no WebMCP execution method found', output: '' });
           return JSON.stringify({ ok: true, error: '', output: typeof res === 'string' ? res : JSON.stringify(res) });
         }
-        const el = sel ? document.querySelector(sel) : (document.activeElement || document.body);
+        const el = resolveSel(sel);
         if (!el) return JSON.stringify({ ok: false, error: 'element not found for selector: ' + sel, output: '' });
         if (act === 'click') {
           el.scrollIntoView({ block: 'center', inline: 'center' });
@@ -333,6 +427,18 @@ pub fn cdp_action_js(action: str, selector: str, value: str) -> str {
           el.dispatchEvent(new Event('change', { bubbles: true }));
           await new Promise(r => requestAnimationFrame(() => setTimeout(r, 0)));
           return JSON.stringify({ ok: true, error: '', output: 'typed' });
+        }
+        if (act === 'select') {
+          if (el.tagName !== 'SELECT') return JSON.stringify({ ok: false, error: 'element is not a select: ' + el.tagName.toLowerCase(), output: '' });
+          const opts = Array.from(el.options || []);
+          const vLow = val.toLowerCase();
+          let hit = opts.find(o => o.value === val) || opts.find(o => (o.text || '').trim() === val) || opts.find(o => (o.text || '').toLowerCase().includes(vLow));
+          if (!hit) return JSON.stringify({ ok: false, error: 'option not found: ' + val, output: '' });
+          el.value = hit.value;
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+          await new Promise(r => requestAnimationFrame(() => setTimeout(r, 0)));
+          return JSON.stringify({ ok: true, error: '', output: 'selected ' + (hit.text || hit.value).trim() });
         }
         if (act === 'press') {
           el.focus();
@@ -416,6 +522,15 @@ priv fn extract_runtime_value_json(cdp_envelope_json: str) -> str fails { CdpErr
     }
 }
 
+priv fn extract_target_id_json(cdp_envelope_json: str) -> str fails { CdpError } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(cdp_envelope_json).view_of())
+    let tid_opt: Option<str> = try { cur.field("result")?.field("targetId")?.as_str()? }
+    match tid_opt {
+        .Some(v) => v
+        .None => fail CdpError { message: "CDP Target.createTarget returned no targetId" }
+    }
+}
+
 pub fn find_chrome_binary() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     if std.sys.Env.var("VEIN_CHROME_BIN") is .Some(env_bin) {
         if !env_bin.is_empty() && (std.sys.Fs.exists(env_bin) ?? false) {
@@ -469,17 +584,64 @@ pub fn cdp_list_tabs(cdp_http_base: str) -> Vec<TabInfo> needs { std.sys.Net, st
     parse_cdp_tabs(list_json)
 }
 
-pub fn cdp_discover_ws(cdp_http_base: str) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { CdpError } {
+priv fn resolve_tab_match(tabs: [TabInfo], tab_id_or_prefix: str) -> Option<TabInfo> {
+    for t in tabs {
+        if t.id == tab_id_or_prefix {
+            return .Some(t.clone())
+        }
+    }
+    for t in tabs {
+        if t.id.starts_with(tab_id_or_prefix) {
+            return .Some(t.clone())
+        }
+    }
+    .None
+}
+
+pub fn cdp_discover_tab(
+    cdp_http_base: str,
+    preferred_tab_id: Option<str>,
+) -> (str, str) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { CdpError } {
     let base = normalize_cdp_base(cdp_http_base)
     let list_json = cdp_http_get("$base/json/list")?
-    if parse_cdp_targets_ws_url(list_json) is .Some(ws_url) {
-        return ws_url
+    let tabs = parse_cdp_tabs(list_json)
+    if preferred_tab_id is .Some(pid) {
+        if !pid.is_empty() {
+            if resolve_tab_match(tabs.view_of(), pid) is .Some(t) {
+                return (t.id, t.ws_url)
+            }
+        }
+    }
+    if tabs.len() > 0 {
+        return (tabs[0].id.clone(), tabs[0].ws_url.clone())
     }
     let new_json = cdp_http_get("$base/json/new?about:blank")?
+    let new_tabs = parse_cdp_tabs(new_json)
+    if new_tabs.len() > 0 {
+        return (new_tabs[0].id.clone(), new_tabs[0].ws_url.clone())
+    }
     if parse_cdp_targets_ws_url(new_json) is .Some(ws_url) {
-        return ws_url
+        return ("", ws_url)
     }
     fail CdpError { message: "no debuggable page target found at $base" }
+}
+
+pub fn cdp_discover_ws(cdp_http_base: str) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { CdpError } {
+    let (_, ws_url) = cdp_discover_tab(cdp_http_base, .None)?
+    ws_url
+}
+
+priv fn cdp_browser_ws_url(cdp_http_base: str) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { CdpError } {
+    let base = normalize_cdp_base(cdp_http_base)
+    let ver_json = cdp_http_get("$base/json/version")?
+    let cur = std.json.Cursor.new(std.bytes.of_str(ver_json).view_of())
+    let ws_opt: Option<str> = try { cur.field("webSocketDebuggerUrl")?.as_str()? }
+    if ws_opt is .Some(u) {
+        if !u.is_empty() {
+            return u
+        }
+    }
+    cdp_discover_ws(base)?
 }
 
 priv fn cdp_send_and_wait(
@@ -582,9 +744,62 @@ priv fn cdp_connect_ws(ws_url: str) -> http.WsConn needs { std.sys.Net, std.sys.
     }
 }
 
-pub fn cdp_session_connect(cdp_http_base: str) -> CdpSession needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { CdpError } {
+pub fn cdp_tab_new(
+    cdp_http_base: str,
+    url: str,
+) -> TabInfo needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { CdpError } {
     let base = normalize_cdp_base(cdp_http_base)
-    let ws_url = cdp_discover_ws(base)?
+    let bws = cdp_browser_ws_url(base)?
+    let ws = cdp_connect_ws(bws)?
+    defer http.WsConn.abort(move ws)
+    let target_url = if url.is_empty() { "about:blank" } else { url.clone() }
+    let resp = cdp_send_and_wait(mut ws, 1, "Target.createTarget", "{\"url\":\"${escape_json_str(target_url)}\"}", 10_000)?
+    let tid = extract_target_id_json(resp)?
+    let tabs = cdp_list_tabs(base)?
+    if resolve_tab_match(tabs.view_of(), tid) is .Some(info) {
+        return info
+    }
+    TabInfo { id: tid, title: "", url: target_url, ws_url: "" }
+}
+
+pub fn cdp_tab_activate(
+    cdp_http_base: str,
+    tab_id_or_prefix: str,
+) -> TabInfo needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { CdpError } {
+    let base = normalize_cdp_base(cdp_http_base)
+    let tabs = cdp_list_tabs(base)?
+    let .Some(info) = resolve_tab_match(tabs.view_of(), tab_id_or_prefix) else {
+        fail CdpError { message: "tab '$tab_id_or_prefix' not found" }
+    }
+    let bws = cdp_browser_ws_url(base)?
+    let ws = cdp_connect_ws(bws)?
+    defer http.WsConn.abort(move ws)
+    let _ = cdp_send_and_wait(mut ws, 1, "Target.activateTarget", "{\"targetId\":\"${escape_json_str(info.id)}\"}", 5_000)?
+    info
+}
+
+pub fn cdp_tab_close(
+    cdp_http_base: str,
+    tab_id_or_prefix: str,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { CdpError } {
+    let base = normalize_cdp_base(cdp_http_base)
+    let tabs = cdp_list_tabs(base)?
+    let .Some(info) = resolve_tab_match(tabs.view_of(), tab_id_or_prefix) else {
+        fail CdpError { message: "tab '$tab_id_or_prefix' not found" }
+    }
+    let bws = cdp_browser_ws_url(base)?
+    let ws = cdp_connect_ws(bws)?
+    defer http.WsConn.abort(move ws)
+    let _ = cdp_send_and_wait(mut ws, 1, "Target.closeTarget", "{\"targetId\":\"${escape_json_str(info.id)}\"}", 5_000)?
+    info.id
+}
+
+pub fn cdp_session_connect_tab(
+    cdp_http_base: str,
+    preferred_tab_id: Option<str>,
+) -> CdpSession needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { CdpError } {
+    let base = normalize_cdp_base(cdp_http_base)
+    let (tab_id, ws_url) = cdp_discover_tab(base, preferred_tab_id)?
     let ws = cdp_connect_ws(ws_url)?
     let next_id: u64 = 1
     let init_res = try {
@@ -605,12 +820,26 @@ pub fn cdp_session_connect(cdp_http_base: str) -> CdpSession needs { std.sys.Net
         next_id: next_id,
         base_url: base,
         ws_url: ws_url,
+        tab_id: tab_id,
     }
+}
+
+pub fn cdp_session_connect(cdp_http_base: str) -> CdpSession needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { CdpError } {
+    cdp_session_connect_tab(cdp_http_base, .None)?
 }
 
 pub fn cdp_session_close(move s: CdpSession) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let CdpSession { ws, .. } = move s
     http.WsConn.abort(move ws)
+}
+
+pub fn cdp_session_snapshot(
+    mut s: CdpSession,
+    now_ms: i64,
+) -> PageSnapshot needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { CdpError } {
+    cdp_wait_ready_fast(mut s.ws, mut s.next_id, false)
+    let payload_json = cdp_eval_string(mut s.ws, mut s.next_id, cdp_inspector_js())?
+    decode_cdp_snapshot(payload_json, now_ms)?
 }
 
 pub fn cdp_session_open_and_snapshot(
@@ -737,8 +966,9 @@ priv fn cdp_is_alive(cdp_http_base: str) -> bool needs { std.sys.Net, std.sys.Cl
     }
 }
 
-pub fn resolve_or_autostart_cdp(
+pub fn resolve_or_autostart_cdp_profile(
     explicit_cdp: Option<str>,
+    profile: str,
     headed: bool,
 ) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { CdpError } {
     if explicit_cdp is .Some(u) {
@@ -751,7 +981,8 @@ pub fn resolve_or_autostart_cdp(
             return normalize_cdp_base(env_u)
         }
     }
-    let port: u16 = 9222u16
+    let clean_profile = sanitize_profile_name(profile)
+    let port: u16 = profile_default_port(clean_profile)
     if std.sys.Env.var("VEIN_CDP_PORT") is .Some(ps) {
         let p_opt: Option<u64> = try std.num.parse_u64(ps)
         if p_opt is .Some(p) {
@@ -770,8 +1001,16 @@ pub fn resolve_or_autostart_cdp(
         }
     }
     let home = std.sys.Env.var("HOME") ?? "/tmp"
-    let _ = launch_chrome_daemon(port, headed, "$home/.vein/chrome-$port")?
+    let profile_dir = "$home/.vein/profiles/$clean_profile"
+    let _ = launch_chrome_daemon(port, headed, profile_dir)?
     base
+}
+
+pub fn resolve_or_autostart_cdp(
+    explicit_cdp: Option<str>,
+    headed: bool,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { CdpError } {
+    resolve_or_autostart_cdp_profile(explicit_cdp, "default", headed)?
 }
 
 pub fn launch_chrome_daemon(

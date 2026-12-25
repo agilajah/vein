@@ -36,6 +36,9 @@ test "engine blocks unsafe urls, pauses on high risk, and records diffs on fast-
     }
 
     provide {
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
         std.sys.Clock.Fixed,
         std.sys.Random.Live,
         std.sys.Net.Live,
@@ -67,6 +70,11 @@ test "engine blocks unsafe urls, pauses on high risk, and records diffs on fast-
         assert !bad_type.ok
         assert bad_type.status == "error"
         assert bad_type.message.contains("non-editable")
+
+        let bad_select = perform_action("s1", "select", "@e1", "Pro", false, .None)
+        assert !bad_select.ok
+        assert bad_select.status == "error"
+        assert bad_select.message.contains("non-select")
 
         let r2 = perform_action("s1", "click", "@e1", "", false, .None)
         assert r2.ok
