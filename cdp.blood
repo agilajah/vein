@@ -66,6 +66,7 @@ priv struct CdpExtractPayload {
     pub elements: Vec<CdpRawElement> = []
     pub webmcp_tools: Vec<WebMcpTool> = []
     pub discovered_apis: Vec<ApiEndpoint> = []
+    pub console_logs: Vec<ConsoleEntry> = []
     pub cross_origin_iframes: Vec<CdpCrossOriginFrame> = []
     pub warnings: Vec<str> = []
 }
@@ -430,6 +431,44 @@ pub fn cdp_network_hook_js() -> str {
           return origSend.apply(this, arguments);
         };
       }
+      window.__veinConsole = window.__veinConsole || [];
+      const pushLog = (level, msg, source) => {
+        try {
+          const list = window.__veinConsole;
+          if (list.length >= 40) list.shift();
+          list.push({
+            level: String(level || 'log'),
+            message: String(msg || '').slice(0, 240),
+            source: String(source || '').slice(0, 120)
+          });
+        } catch (e) {}
+      };
+      const fmtArgs = (args) => {
+        try {
+          return Array.from(args || []).map(a => {
+            if (typeof a === 'string') return a;
+            if (a && a.message) return String(a.message);
+            try { return JSON.stringify(a); } catch (e) { return String(a); }
+          }).join(' ');
+        } catch (e) { return ''; }
+      };
+      ['error', 'warn', 'log'].forEach((lvl) => {
+        if (typeof console[lvl] === 'function') {
+          const orig = console[lvl].bind(console);
+          console[lvl] = function() {
+            pushLog(lvl, fmtArgs(arguments), 'console');
+            return orig.apply(console, arguments);
+          };
+        }
+      });
+      window.addEventListener('error', (e) => {
+        const src = (e && e.filename ? String(e.filename) : '') + (e && e.lineno ? ':' + e.lineno : '');
+        pushLog('error', (e && (e.message || (e.error && e.error.message))) || 'uncaught error', src);
+      });
+      window.addEventListener('unhandledrejection', (e) => {
+        const r = e ? e.reason : '';
+        pushLog('error', 'Unhandled rejection: ' + (r && r.message ? r.message : String(r || '')), 'promise');
+      });
     })();
     """
 }
@@ -855,6 +894,7 @@ pub fn cdp_inspector_js() -> str {
         elements,
         webmcp_tools,
         discovered_apis,
+        console_logs: Array.isArray(window.__veinConsole) ? window.__veinConsole.slice(0, 40) : [],
         cross_origin_iframes,
         warnings
       });
@@ -1034,6 +1074,7 @@ pub fn decode_cdp_snapshot(payload_json: str, now_ms: i64) -> PageSnapshot fails
         elements: move elements,
         webmcp_tools: payload.webmcp_tools,
         discovered_apis: payload.discovered_apis,
+        console_logs: payload.console_logs,
         warnings: payload.warnings,
         needs_js_hint: false,
         captured_at_ms: now_ms,
@@ -1520,6 +1561,32 @@ priv fn cdp_dispatch_hover_scoped(
     let _ = cdp_send_and_wait_scoped(mut ws, mv_id, session_id, "Input.dispatchMouseEvent", "{\"type\":\"mouseMoved\",\"x\":$x,\"y\":$y,\"button\":\"none\"}", 5_000)?
 }
 
+pub fn parse_key_combo(combo: str) -> (u64, str) {
+    let trimmed = combo.trim()
+    if trimmed == "+" {
+        return (0u64, "+")
+    }
+    let parts = trimmed.split("+")
+    if parts.len() <= 1 {
+        return (0u64, trimmed)
+    }
+    let mods: u64 = 0u64
+    let last_idx = parts.len() - 1
+    for i in 0..last_idx {
+        let tok = ascii_lower(parts[i].trim())
+        if tok == "alt" || tok == "option" {
+            mods = mods | 1u64
+        } else if tok == "ctrl" || tok == "control" {
+            mods = mods | 2u64
+        } else if tok == "meta" || tok == "cmd" || tok == "command" || tok == "super" || tok == "controlormeta" {
+            mods = mods | 4u64
+        } else if tok == "shift" {
+            mods = mods | 8u64
+        }
+    }
+    (mods, parts[last_idx].trim())
+}
+
 priv fn key_dispatch_spec(key_name: str) -> (str, str, u64, str) {
     let low = ascii_lower(key_name)
     if low == "enter" || low == "return" { return ("Enter", "Enter", 13u64, "\\r") }
@@ -1532,6 +1599,22 @@ priv fn key_dispatch_spec(key_name: str) -> (str, str, u64, str) {
     if low == "arrowleft" || low == "left" { return ("ArrowLeft", "ArrowLeft", 37u64, "") }
     if low == "arrowright" || low == "right" { return ("ArrowRight", "ArrowRight", 39u64, "") }
     if low == "space" || key_name == " " { return (" ", "Space", 32u64, " ") }
+    if key_name.len() == 1 {
+        let b = key_name.byte(0)
+        if b >= 'a' && b <= 'z' {
+            let up_b = (b.to_u64() - 32u64).to_u8()
+            let ch_buf = std.bytes.Bytes.with_capacity(1)
+            ch_buf.push_byte(up_b)
+            let up_s = ch_buf.to_str() ?? key_name.clone()
+            return (key_name.clone(), "Key$up_s", up_b.to_u64(), key_name.clone())
+        }
+        if b >= 'A' && b <= 'Z' {
+            return (key_name.clone(), "Key$key_name", b.to_u64(), key_name.clone())
+        }
+        if b >= '0' && b <= '9' {
+            return (key_name.clone(), "Digit$key_name", b.to_u64(), key_name.clone())
+        }
+    }
     (key_name.clone(), "", 0u64, key_name.clone())
 }
 
@@ -1541,19 +1624,22 @@ priv fn cdp_dispatch_key_scoped(
     session_id: str,
     key_name: str,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { CdpError } {
-    let (k, code, vk, txt) = key_dispatch_spec(key_name)
+    let (mods, base_key) = parse_key_combo(key_name)
+    let (k, code, vk, txt) = key_dispatch_spec(base_key)
     let k_esc = escape_json_str(k)
     let code_field = if code.is_empty() { "" } else { ",\"code\":\"${escape_json_str(code)}\"" }
     let vk_field = if vk == 0 { "" } else { ",\"windowsVirtualKeyCode\":$vk,\"nativeVirtualKeyCode\":$vk" }
-    let txt_field = if txt.is_empty() { "" } else { ",\"text\":\"$txt\"" }
+    let mod_field = if mods == 0 { "" } else { ",\"modifiers\":$mods" }
+    let is_shortcut = (mods & 6u64) != 0u64
+    let txt_field = if is_shortcut || txt.is_empty() { "" } else { ",\"text\":\"$txt\"" }
     let dn_id = next_id
     next_id += 1
-    let dn_type = if txt.is_empty() { "rawKeyDown" } else { "keyDown" }
-    let dn_params = "{\"type\":\"$dn_type\",\"key\":\"$k_esc\"$code_field$vk_field$txt_field}"
+    let dn_type = if is_shortcut || txt.is_empty() { "rawKeyDown" } else { "keyDown" }
+    let dn_params = "{\"type\":\"$dn_type\",\"key\":\"$k_esc\"$code_field$vk_field$mod_field$txt_field}"
     let _ = cdp_send_and_wait_scoped(mut ws, dn_id, session_id, "Input.dispatchKeyEvent", dn_params, 5_000)?
     let up_id = next_id
     next_id += 1
-    let up_params = "{\"type\":\"keyUp\",\"key\":\"$k_esc\"$code_field$vk_field}"
+    let up_params = "{\"type\":\"keyUp\",\"key\":\"$k_esc\"$code_field$vk_field$mod_field}"
     let _ = cdp_send_and_wait_scoped(mut ws, up_id, session_id, "Input.dispatchKeyEvent", up_params, 5_000)?
 }
 
@@ -1892,10 +1978,61 @@ pub fn cdp_session_action_and_snapshot(
     (outcome.output, move snap)
 }
 
+priv fn cdp_resolve_point_scoped(
+    mut ws: http.WsConn,
+    mut next_id: u64,
+    session_id: str,
+    target_sel: str,
+) -> (i64, i64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { CdpError } {
+    if parse_xy_selector(target_sel) is .Some(pair) {
+        return pair
+    }
+    let prep_json = cdp_eval_string_scoped(mut ws, mut next_id, session_id, cdp_prepare_input_js("hover", target_sel))?
+    let prep = try {
+        std.json.decode<CdpInputPrep>(prep_json)?
+    } catch {
+        _ => fail CdpError { message: "failed to resolve drag point for '$target_sel': $prep_json" }
+    }
+    if !prep.ok {
+        fail CdpError { message: if prep.error.is_empty() { "drag target not found: $target_sel" } else { prep.error } }
+    }
+    (prep.x, prep.y)
+}
+
+pub fn cdp_session_drag_and_snapshot(
+    mut s: CdpSession,
+    from_sel: str,
+    to_sel: str,
+    now_ms: i64,
+) -> (str, PageSnapshot) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { CdpError } {
+    let (x1, y1) = cdp_resolve_point_scoped(mut s.ws, mut s.next_id, s.session_id, from_sel)?
+    let (x2, y2) = cdp_resolve_point_scoped(mut s.ws, mut s.next_id, s.session_id, to_sel)?
+    let id1 = s.next_id
+    s.next_id += 1
+    let _ = cdp_send_and_wait_scoped(mut s.ws, id1, s.session_id, "Input.dispatchMouseEvent", "{\"type\":\"mouseMoved\",\"x\":$x1,\"y\":$y1,\"button\":\"none\"}", 5_000)?
+    let id2 = s.next_id
+    s.next_id += 1
+    let _ = cdp_send_and_wait_scoped(mut s.ws, id2, s.session_id, "Input.dispatchMouseEvent", "{\"type\":\"mousePressed\",\"x\":$x1,\"y\":$y1,\"button\":\"left\",\"clickCount\":1,\"buttons\":1}", 5_000)?
+    for step in 1..=6 {
+        let mx = x1 + ((x2 - x1) * step.to_i64()) / 6
+        let my = y1 + ((y2 - y1) * step.to_i64()) / 6
+        let mid = s.next_id
+        s.next_id += 1
+        let _ = cdp_send_and_wait_scoped(mut s.ws, mid, s.session_id, "Input.dispatchMouseEvent", "{\"type\":\"mouseMoved\",\"x\":$mx,\"y\":$my,\"button\":\"left\",\"buttons\":1}", 5_000)?
+        std.sys.Clock.sleep(std.time.millis(15))
+    }
+    let id3 = s.next_id
+    s.next_id += 1
+    let _ = cdp_send_and_wait_scoped(mut s.ws, id3, s.session_id, "Input.dispatchMouseEvent", "{\"type\":\"mouseReleased\",\"x\":$x2,\"y\":$y2,\"button\":\"left\",\"clickCount\":1,\"buttons\":0}", 5_000)?
+    let _ = try cdp_eval_string_scoped(mut s.ws, mut s.next_id, s.session_id, "(async () => { await new Promise(r => requestAnimationFrame(() => setTimeout(r, 0))); return 'ok'; })()")
+    let snap = cdp_snapshot_with_oopifs(mut s, now_ms)?
+    ("dragged ($x1,$y1) -> ($x2,$y2)", move snap)
+}
+
 pub fn cdp_session_upload_and_snapshot(
     mut s: CdpSession,
     selector: str,
-    file_path: str,
+    file_paths: [str],
     now_ms: i64,
 ) -> (str, PageSnapshot) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { CdpError } {
     let dom_id = s.next_id
@@ -1908,13 +2045,18 @@ pub fn cdp_session_upload_and_snapshot(
     let eval_params = "{\"expression\":\"${escape_json_str(expr)}\",\"returnByValue\":false}"
     let eval_resp = cdp_send_and_wait_scoped(mut s.ws, eval_id, s.session_id, "Runtime.evaluate", eval_params, 10_000)?
     let oid = extract_object_id_json(eval_resp)?
+    let file_items: Vec<str> = []
+    for fp in file_paths {
+        file_items.push("\"${escape_json_str(fp)}\"")
+    }
+    let files_json = "[${std.text.join(file_items, ",")}]"
     let set_id = s.next_id
     s.next_id += 1
-    let set_params = "{\"objectId\":\"${escape_json_str(oid)}\",\"files\":[\"${escape_json_str(file_path)}\"]}"
+    let set_params = "{\"objectId\":\"${escape_json_str(oid)}\",\"files\":$files_json}"
     let _ = cdp_send_and_wait_scoped(mut s.ws, set_id, s.session_id, "DOM.setFileInputFiles", set_params, 10_000)?
     let _ = try cdp_eval_string_scoped(mut s.ws, mut s.next_id, s.session_id, "(async () => { await new Promise(r => requestAnimationFrame(() => setTimeout(r, 0))); return 'ok'; })()")
     let snap = cdp_snapshot_with_oopifs(mut s, now_ms)?
-    ("uploaded $file_path", move snap)
+    ("uploaded ${file_paths.len()} file(s)", move snap)
 }
 
 pub fn cdp_session_wait_and_snapshot(

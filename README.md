@@ -23,9 +23,9 @@ Most agent browsers waste time, tokens, or trust in one of three ways:
 `vein` compiles to a single native binary and solves all three:
 
 - **3-tier auto-fallback (`fast` → `lightpanda` → `chrome`):** Reads simple pages over native HTTP (`fast` lane, ~11.5 ms, 0 MB Chrome RAM), optionally drives [Lightpanda](https://lightpanda.io) (`--engine lightpanda` / `VEIN_ENGINE=lightpanda`), and automatically escalates to real Chrome if a page needs JS or Lightpanda fails.
-- **Real browser input (`isTrusted: true`):** Dispatches genuine CDP mouse and keyboard events (`Input.dispatchMouseEvent`, `Input.dispatchKeyEvent`, `Input.insertText`) for `click`, `hover`, `type`, `press`, and coordinate clicks (`--xy X,Y` for `<canvas>` and closed Shadow DOM). Includes `[contenteditable]` rich-text editors and automatic navigation settle waits on link/form clicks.
+- **Real browser input (`isTrusted: true`):** Dispatches genuine CDP mouse and keyboard events (`Input.dispatchMouseEvent`, `Input.dispatchKeyEvent`, `Input.insertText`) for `click`, `hover`, `drag`, `type`, `press` (including modifier shortcuts like `Shift+Tab`, `Cmd+A`, `Ctrl+K`), and coordinate clicks (`--xy X,Y` for `<canvas>` and closed Shadow DOM). Includes `[contenteditable]` rich-text editors and automatic navigation settle waits on link/form clicks.
 - **Same-origin & cross-origin `<iframe>` support:** Walks same-origin iframes (`path::frame:...`), Open Shadow DOM (`shadow::...`), and cross-origin OOPIFs (`oopif::<targetId>`) and exposes their controls as normal `@eN` refs.
-- **File uploads & download tracking:** Attaches local files via `DOM.setFileInputFiles` (`vein upload`) and routes downloads into the active profile's folder (`vein downloads`).
+- **Multi-file uploads, downloads & console logs:** Attaches one or more local files via `DOM.setFileInputFiles` (`vein upload`), routes downloads into the active profile's folder (`vein downloads`), and captures `console.log`/`warn`/`error` plus uncaught JS errors (`vein console --errors-only`).
 - **Hidden API discovery & direct calls:** Watches `fetch` and `XMLHttpRequest` calls while browsing, surfaces discovered JSON endpoints right in the page map (method, URL, status, request key names, response shape), and lets agents call them directly inside the authenticated Chrome session (`vein api call`).
 - **Compiled 0-token playbooks:** Turns any recorded session into a reusable JSON playbook (`vein compile --param query=shoes`) and replays it deterministically in milliseconds with **0 LLM calls** (`vein run --var query=boots`). If the page changes and a target disappears, it stops with `needs_ai_fallback` and hands the live map back to the AI.
 - **"Take the Wheel" human handoff:** Pops open a visible Chrome window on the exact same saved profile and URL for 2FA, logins, or human verification checks (`vein handoff start`), then snaps control right back (`vein handoff resume --headless`).
@@ -36,7 +36,7 @@ Most agent browsers waste time, tokens, or trust in one of three ways:
 - **WebMCP detection:** Reads both declarative `<form toolname="...">` / `application/webmcp+json` tools and imperative `navigator.modelContext` tools in Chrome.
 - **Built-in safety firewall:** Strips hidden DOM content, flags prompt-injection phrases, fences page and API output, blocks unsafe URL schemes and private IPs by default, and pauses high-risk clicks, consequential WebMCP tools, and risky API calls until explicitly approved.
 - **SQLite flight recorder:** Saves every session, policy, active tab, snapshot, diff, and warning locally via `sql.sqlite` (`bsqlite`) for replay and playbook compilation.
-- **Native MCP stdio server:** Exposes **21 tools** over newline-delimited JSON-RPC 2.0 supporting both `2025-11-25` (`initialize`) and `2026-07-28` (`server/discover`).
+- **Native MCP stdio server:** Exposes **23 tools** over newline-delimited JSON-RPC 2.0 supporting both `2025-11-25` (`initialize`) and `2026-07-28` (`server/discover`).
 
 ## What the agent sees
 
@@ -196,12 +196,14 @@ blood build vein.main --release -o ./vein
 | `vein diff [--json]` | Print the structural diff from the last step |
 | `vein click <@eN> \| --xy X,Y [--approve] [--json]` | Real browser click (`isTrusted: true`) on a ref, shadow DOM, iframe/OOPIF, or canvas coordinates |
 | `vein hover <@eN> \| --xy X,Y [--json]` | Real mouse hover (`isTrusted: true`) to trigger menus/tooltips |
+| `vein drag <from> <to> [--approve] [--json]` | Real mouse drag-and-drop between refs or `xy:X,Y` coordinates |
 | `vein type <@eN> <text> [--approve] [--json]` | Real keyboard/text input into inputs, textareas, and `[contenteditable]` editors |
-| `vein upload <@eN> <FILE_PATH> [--approve] [--json]` | Attach a local file to `<input type="file">` via `DOM.setFileInputFiles` |
+| `vein upload <@eN> <FILE1> [FILE2 ...] [--approve] [--json]` | Attach one or more local files to `<input type="file">` via `DOM.setFileInputFiles` |
+| `vein console [--errors-only] [--json]` | Show captured browser console messages, warnings, and uncaught JS errors |
 | `vein downloads [--profile NAME] [--json]` | List completed downloads saved in the active profile's download directory |
 | `vein select <@eN> <option> [--approve] [--json]` | Choose an option in a `<select>` dropdown by value or label |
 | `vein scroll [down\|up\|top\|bottom] [--px N] [--json]` | Scroll the active page and return the diff |
-| `vein press <key> [@eN] [--approve]` | Dispatch a key press (e.g. `Enter`) |
+| `vein press <key-combo> [@eN] [--approve]` | Dispatch a key or modifier shortcut (`Enter`, `Shift+Tab`, `Cmd+A`, `Ctrl+K`) |
 | `vein wait <selector-or-text> [--timeout MS] [--json]` | Wait for delayed JS elements or text (including open Shadow DOM) |
 | `vein screenshot [OUT_PATH]` | Capture a PNG screenshot of the active tab |
 | `vein tabs [--json]` | List open tabs (`*` marks the session's active tab) |
@@ -236,15 +238,17 @@ Add `vein` to any MCP client config:
 }
 ```
 
-### Exposed tools (21)
+### Exposed tools (23)
 
 | Tool | Description |
 |---|---|
 | `vein_open` | Open a URL via `auto`, `fast`, or `chrome` lane (auto-escalates SPAs) with safety filtering and `@eN` map |
 | `vein_map` | Return the latest compact `@eN` page map for a session |
 | `vein_diff` | Return the structural diff from the most recent step |
-| `vein_act` | Run `click`, `hover`, `type`, `press`, `select`, or `webmcp` (real `isTrusted` input; supports `xy:X,Y`) with risk gating |
-| `vein_upload` | Attach a local file to an `<input type="file">` element via `DOM.setFileInputFiles` |
+| `vein_act` | Run `click`, `hover`, `type`, `press` (supports `Shift+Tab`, `Cmd+A`, `Ctrl+K`), `select`, or `webmcp` (`xy:X,Y`) |
+| `vein_drag` | Drag from a source ref or `xy:X,Y` to a destination ref or `xy:X,Y` with real mouse events |
+| `vein_upload` | Attach one or more local files (`path` or `paths`) to `<input type="file">` via `DOM.setFileInputFiles` |
+| `vein_console` | Return captured browser console messages, warnings, and uncaught JS errors (`errors_only` filter) |
 | `vein_downloads` | List completed downloads saved in the active profile's download directory |
 | `vein_scroll` | Scroll the active page `down`, `up`, `top`, or `bottom` |
 | `vein_wait` | Wait for a CSS selector or text string to appear (including open Shadow DOM) |

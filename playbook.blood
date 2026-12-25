@@ -117,6 +117,32 @@ pub fn compile_steps_to_playbook(
                     }
                 }
             }
+        } else if act == "drag" {
+            let from_sel = if st.target.starts_with("xy:") {
+                st.target.clone()
+            } else {
+                match find_el_by_ref_opt(prev_snap.clone(), st.target) {
+                    .Some(el) => el.selector
+                    .None => st.target.clone()
+                }
+            }
+            let to_sel = if st.value.starts_with("xy:") {
+                st.value.clone()
+            } else {
+                match find_el_by_ref_opt(prev_snap.clone(), st.value) {
+                    .Some(el) => el.selector
+                    .None => st.value.clone()
+                }
+            }
+            pb_steps.push(PlaybookStep {
+                action: "drag",
+                url: "",
+                selector: from_sel,
+                fallback_role: "",
+                fallback_name: "",
+                value: to_sel,
+                approved: st.approved == 1,
+            })
         } else if act == "scroll" {
             pb_steps.push(PlaybookStep {
                 action: "scroll",
@@ -220,7 +246,7 @@ pub fn resolve_playbook_element(snap: PageSnapshot, step: PlaybookStep) -> Optio
 }
 
 priv fn step_needs_chrome(act: str) -> bool {
-    act == "hover" || act == "type" || act == "select" || act == "scroll" || act == "press" || act == "wait" || act == "webmcp" || act == "tab_new" || act == "upload"
+    act == "hover" || act == "type" || act == "select" || act == "scroll" || act == "press" || act == "wait" || act == "webmcp" || act == "tab_new" || act == "upload" || act == "drag"
 }
 
 priv fn cdp_base_for_step(
@@ -333,6 +359,67 @@ pub fn run_playbook_warm(
             r
         } else if act == "scroll" || act == "webmcp" {
             let (r, nw) = perform_action_warm(session_id, act, sub_sel, sub_val, approved, eff_cdp, move cur_warm)
+            cur_warm = move nw
+            r
+        } else if act == "drag" {
+            let (r, nw) = if sub_sel.starts_with("xy:") && sub_val.starts_with("xy:") {
+                drag_warm(session_id, sub_sel, sub_val, approved, eff_cdp, move cur_warm)
+            } else {
+                let snap_opt: Option<PageSnapshot> = match (try latest_snapshot(session_id)) { .Ok(o) => o, .Err(_) => .None }
+                let .Some(cur_snap) = snap_opt else {
+                    let elapsed = now_millis() - start_ms
+                    return (PlaybookRunResult {
+                        ok: false,
+                        status: "needs_ai_fallback",
+                        playbook_name: pb.name.clone(),
+                        steps_total: total,
+                        steps_completed: completed,
+                        failed_step: step_num,
+                        elapsed_ms: elapsed,
+                        message: "step #$step_num (drag) has no active page snapshot; hand back to AI agent",
+                        final_url: "",
+                        final_title: "",
+                        final_map: "",
+                        step_logs: move logs,
+                    }, move cur_warm)
+                }
+                let from_ref = if sub_sel.starts_with("xy:") {
+                    sub_sel.clone()
+                } else {
+                    let fs = PlaybookStep { action: "drag", selector: sub_sel.clone() }
+                    match resolve_playbook_element(cur_snap.clone(), fs) {
+                        .Some(el) => el.ref_id
+                        .None => ""
+                    }
+                }
+                let to_ref = if sub_val.starts_with("xy:") {
+                    sub_val.clone()
+                } else {
+                    let ts_step = PlaybookStep { action: "drag", selector: sub_val.clone() }
+                    match resolve_playbook_element(cur_snap.clone(), ts_step) {
+                        .Some(el) => el.ref_id
+                        .None => ""
+                    }
+                }
+                if from_ref.is_empty() || to_ref.is_empty() {
+                    let elapsed = now_millis() - start_ms
+                    return (PlaybookRunResult {
+                        ok: false,
+                        status: "needs_ai_fallback",
+                        playbook_name: pb.name.clone(),
+                        steps_total: total,
+                        steps_completed: completed,
+                        failed_step: step_num,
+                        elapsed_ms: elapsed,
+                        message: "step #$step_num (drag) target not found (from='$sub_sel', to='$sub_val')",
+                        final_url: cur_snap.url.clone(),
+                        final_title: cur_snap.title.clone(),
+                        final_map: render_snapshot_map(cur_snap, false),
+                        step_logs: move logs,
+                    }, move cur_warm)
+                }
+                drag_warm(session_id, from_ref, to_ref, approved, eff_cdp, move cur_warm)
+            }
             cur_warm = move nw
             r
         } else if act == "click" || act == "hover" || act == "type" || act == "select" || act == "press" || act == "upload" {

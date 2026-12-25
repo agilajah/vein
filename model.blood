@@ -89,6 +89,13 @@ pub struct PlaybookRunResult {
 }
 
 @derive(std.Json, Eq, Show)
+pub struct ConsoleEntry {
+    pub level: str = "log"
+    pub message: str = ""
+    pub source: str = ""
+}
+
+@derive(std.Json, Eq, Show)
 pub struct DownloadEntry {
     pub name: str = ""
     pub path: str = ""
@@ -104,6 +111,7 @@ pub struct PageSnapshot {
     pub elements: Vec<ElementRef> = []
     pub webmcp_tools: Vec<WebMcpTool> = []
     pub discovered_apis: Vec<ApiEndpoint> = []
+    pub console_logs: Vec<ConsoleEntry> = []
     pub warnings: Vec<str> = []
     pub needs_js_hint: bool = false
     pub captured_at_ms: i64 = 0
@@ -178,6 +186,7 @@ pub fn empty_snapshot(move url: str, move lane: str, now_ms: i64) -> PageSnapsho
         elements: [],
         webmcp_tools: [],
         discovered_apis: [],
+        console_logs: [],
         warnings: [],
         needs_js_hint: false,
         captured_at_ms: now_ms,

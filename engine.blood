@@ -116,7 +116,7 @@ priv fn cdp_upload_with_retry(
     cdp_base: str,
     preferred_tab_id: Option<str>,
     selector: str,
-    file_path: str,
+    file_paths: [str],
     ts: i64,
     move existing: Option<CdpSession>,
 ) -> (Result<(str, PageSnapshot), CdpError>, Option<CdpSession>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
@@ -124,7 +124,7 @@ priv fn cdp_upload_with_retry(
     match move conn_res {
         .Err(ce) => (.Err(ce), .None)
         .Ok(cdp) => {
-            match (try cdp_session_upload_and_snapshot(mut cdp, selector, file_path, ts)) {
+            match (try cdp_session_upload_and_snapshot(mut cdp, selector, file_paths, ts)) {
                 .Ok(pair) => (.Ok(move pair), .Some(move cdp))
                 .Err(e) => {
                     cdp_session_close(move cdp)
@@ -134,7 +134,44 @@ priv fn cdp_upload_with_retry(
                     match (try cdp_session_connect_tab(cdp_base, preferred_tab_id)) {
                         .Err(ce2) => (.Err(ce2), .None)
                         .Ok(cdp2) => {
-                            match (try cdp_session_upload_and_snapshot(mut cdp2, selector, file_path, ts)) {
+                            match (try cdp_session_upload_and_snapshot(mut cdp2, selector, file_paths, ts)) {
+                                .Ok(pair2) => (.Ok(move pair2), .Some(move cdp2))
+                                .Err(e2) => {
+                                    cdp_session_close(move cdp2)
+                                    (.Err(e2), .None)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn cdp_drag_with_retry(
+    cdp_base: str,
+    preferred_tab_id: Option<str>,
+    from_sel: str,
+    to_sel: str,
+    ts: i64,
+    move existing: Option<CdpSession>,
+) -> (Result<(str, PageSnapshot), CdpError>, Option<CdpSession>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let (conn_res, was_reused) = take_or_connect_cdp(cdp_base, preferred_tab_id, move existing)
+    match move conn_res {
+        .Err(ce) => (.Err(ce), .None)
+        .Ok(cdp) => {
+            match (try cdp_session_drag_and_snapshot(mut cdp, from_sel, to_sel, ts)) {
+                .Ok(pair) => (.Ok(move pair), .Some(move cdp))
+                .Err(e) => {
+                    cdp_session_close(move cdp)
+                    if !was_reused {
+                        return (.Err(e), .None)
+                    }
+                    match (try cdp_session_connect_tab(cdp_base, preferred_tab_id)) {
+                        .Err(ce2) => (.Err(ce2), .None)
+                        .Ok(cdp2) => {
+                            match (try cdp_session_drag_and_snapshot(mut cdp2, from_sel, to_sel, ts)) {
                                 .Ok(pair2) => (.Ok(move pair2), .Some(move cdp2))
                                 .Err(e2) => {
                                     cdp_session_close(move cdp2)
@@ -614,14 +651,17 @@ pub fn perform_action_in_dir(
     res
 }
 
-pub fn upload_file_warm(
+pub fn upload_files_warm(
     session_id: str,
     target_ref: str,
-    file_path: str,
+    file_paths: [str],
     approved: bool,
     cdp_url_opt: Option<str>,
     move warm_cdp: Option<CdpSession>,
 ) -> (ActionResult, Option<CdpSession>) needs { std.sys.Env, std.sys.Fs, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup } {
+    if file_paths.len() == 0 {
+        return (error_result(ErrorSpec { session_id: session_id.clone(), status: "error", message: "no files provided for upload", risk: "safe" }), move warm_cdp)
+    }
     let ses_opt: Option<SessionRecord> = try ensure_session(session_id, "chrome", default_policy())
     let .Some(ses) = ses_opt else {
         return (error_result(ErrorSpec { session_id: session_id.clone(), status: "error", message: "failed to load session", risk: "safe" }), move warm_cdp)
@@ -640,26 +680,110 @@ pub fn upload_file_warm(
         .RequireApproval { reason, risk: r } => return (error_result(ErrorSpec { session_id: session_id.clone(), status: "needs_approval", message: reason, risk: r }), move warm_cdp)
         .Allow => ()
     }
-    if !(std.sys.Fs.exists(file_path) ?? false) {
-        return (error_result(ErrorSpec { session_id: session_id.clone(), status: "error", message: "file not found: '$file_path'", risk: el.risk }), move warm_cdp)
-    }
-    let abs_path = if file_path.starts_with("/") {
-        file_path.clone()
-    } else {
-        let pwd = std.sys.Env.var("PWD") ?? ""
-        if pwd.is_empty() { file_path.clone() } else { std.path.join(pwd, file_path) }
+    let abs_paths: Vec<str> = []
+    let pwd = std.sys.Env.var("PWD") ?? ""
+    for fp in file_paths {
+        if !(std.sys.Fs.exists(fp) ?? false) {
+            return (error_result(ErrorSpec { session_id: session_id.clone(), status: "error", message: "file not found: '$fp'", risk: el.risk }), move warm_cdp)
+        }
+        let abs = if fp.starts_with("/") {
+            fp.clone()
+        } else if pwd.is_empty() {
+            fp.clone()
+        } else {
+            std.path.join(pwd, fp)
+        }
+        abs_paths.push(abs)
     }
     let .Some(cdp_base) = cdp_url_opt else {
         return (error_result(ErrorSpec { session_id: session_id.clone(), status: "error", message: "file upload requires a live Chrome CDP lane", risk: el.risk }), move warm_cdp)
     }
     let pref_tab = session_preferred_tab(session_id)
     let ts = now_millis()
-    let (up_res, next_warm) = cdp_upload_with_retry(cdp_base, pref_tab, el.selector, abs_path, ts, move warm_cdp)
+    let (up_res, next_warm) = cdp_upload_with_retry(cdp_base, pref_tab, el.selector, abs_paths.view_of(), ts, move warm_cdp)
     let (msg, next_snap) = match move up_res {
         .Ok(pair) => move pair
         .Err(e) => return (error_result(ErrorSpec { session_id: session_id.clone(), status: "error", message: e.message, risk: el.risk }), move next_warm)
     }
-    let res = finalize_step(session_id, "upload", target_ref, abs_path, msg, el.risk, approved, false, .Some(prev), move next_snap)
+    let joined = std.text.join(abs_paths, ",")
+    let res = finalize_step(session_id, "upload", target_ref, joined, msg, el.risk, approved, false, .Some(prev), move next_snap)
+    (res, move next_warm)
+}
+
+pub fn upload_file_warm(
+    session_id: str,
+    target_ref: str,
+    file_path: str,
+    approved: bool,
+    cdp_url_opt: Option<str>,
+    move warm_cdp: Option<CdpSession>,
+) -> (ActionResult, Option<CdpSession>) needs { std.sys.Env, std.sys.Fs, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup } {
+    let one: Vec<str> = [file_path.clone()]
+    upload_files_warm(session_id, target_ref, one.view_of(), approved, cdp_url_opt, move warm_cdp)
+}
+
+pub fn drag_warm(
+    session_id: str,
+    from_target: str,
+    to_target: str,
+    approved: bool,
+    cdp_url_opt: Option<str>,
+    move warm_cdp: Option<CdpSession>,
+) -> (ActionResult, Option<CdpSession>) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup } {
+    let ses_opt: Option<SessionRecord> = try ensure_session(session_id, "chrome", default_policy())
+    let .Some(ses) = ses_opt else {
+        return (error_result(ErrorSpec { session_id: session_id.clone(), status: "error", message: "failed to load session", risk: "safe" }), move warm_cdp)
+    }
+    let pol = decode_policy_or_default(ses.policy_json)
+    let prev_opt: Option<PageSnapshot> = match (try latest_snapshot(session_id)) { .Ok(o) => o, .Err(_) => .None }
+    let .Some(prev) = prev_opt else {
+        return (error_result(ErrorSpec { session_id: session_id.clone(), status: "error", message: "no active page in session '$session_id'; run `vein open <url>` first", risk: "safe" }), move warm_cdp)
+    }
+    let from_el_opt: Option<ElementRef> = .None
+    let from_sel = if from_target.starts_with("xy:") {
+        if parse_xy_selector(from_target).is_none() {
+            return (error_result(ErrorSpec { session_id: session_id.clone(), status: "error", message: "invalid coordinate target '$from_target' (expected xy:X,Y)", risk: "safe" }), move warm_cdp)
+        }
+        from_target.clone()
+    } else {
+        from_el_opt = find_element_by_ref(prev, from_target)
+        let .Some(el) = from_el_opt else {
+            return (error_result(ErrorSpec { session_id: session_id.clone(), status: "error", message: "drag source ref '$from_target' not found on current page", risk: "safe" }), move warm_cdp)
+        }
+        el.selector.clone()
+    }
+    let to_sel = if to_target.starts_with("xy:") {
+        if parse_xy_selector(to_target).is_none() {
+            return (error_result(ErrorSpec { session_id: session_id.clone(), status: "error", message: "invalid coordinate target '$to_target' (expected xy:X,Y)", risk: "safe" }), move warm_cdp)
+        }
+        to_target.clone()
+    } else {
+        let to_el_opt = find_element_by_ref(prev, to_target)
+        let .Some(tel) = to_el_opt else {
+            return (error_result(ErrorSpec { session_id: session_id.clone(), status: "error", message: "drag destination ref '$to_target' not found on current page", risk: "safe" }), move warm_cdp)
+        }
+        tel.selector.clone()
+    }
+    let risk = match from_el_opt {
+        .Some(el) => el.risk.clone()
+        .None => "safe"
+    }
+    match check_action_policy("drag", from_el_opt, .None, approved, pol) {
+        .Deny { reason } => return (error_result(ErrorSpec { session_id: session_id.clone(), status: "denied", message: reason, risk: "blocked" }), move warm_cdp)
+        .RequireApproval { reason, risk: r } => return (error_result(ErrorSpec { session_id: session_id.clone(), status: "needs_approval", message: reason, risk: r }), move warm_cdp)
+        .Allow => ()
+    }
+    let .Some(cdp_base) = cdp_url_opt else {
+        return (error_result(ErrorSpec { session_id: session_id.clone(), status: "error", message: "drag requires a live Chrome CDP lane", risk: risk }), move warm_cdp)
+    }
+    let pref_tab = session_preferred_tab(session_id)
+    let ts = now_millis()
+    let (dr_res, next_warm) = cdp_drag_with_retry(cdp_base, pref_tab, from_sel, to_sel, ts, move warm_cdp)
+    let (msg, next_snap) = match move dr_res {
+        .Ok(pair) => move pair
+        .Err(e) => return (error_result(ErrorSpec { session_id: session_id.clone(), status: "error", message: e.message, risk: risk }), move next_warm)
+    }
+    let res = finalize_step(session_id, "drag", from_target, to_target, msg, risk, approved, false, .Some(prev), move next_snap)
     (res, move next_warm)
 }
 

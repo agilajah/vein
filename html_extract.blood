@@ -841,6 +841,7 @@ pub fn extract_snapshot(url: str, html: str, lane: str, now_ms: i64) -> PageSnap
         elements: move elements,
         webmcp_tools: move webmcp_tools,
         discovered_apis: [],
+        console_logs: [],
         warnings: move warnings,
         needs_js_hint: needs_js,
         captured_at_ms: now_ms,

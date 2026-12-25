@@ -165,3 +165,36 @@ test "xy, oopif, objectId, contenteditable, and iframe helpers work" {
     assert prep.contains("resolveSelWithOffset")
     assert prep.contains("may_navigate")
 }
+
+test "modifier key combos and console log decoding work" {
+    assert parse_key_combo("Enter") == (0u64, "Enter")
+    assert parse_key_combo("+") == (0u64, "+")
+    assert parse_key_combo("Shift+Tab") == (8u64, "Tab")
+    assert parse_key_combo("Ctrl+Shift+K") == (10u64, "K")
+    assert parse_key_combo("Cmd+A") == (4u64, "A")
+    assert parse_key_combo("Alt+ArrowDown") == (1u64, "ArrowDown")
+
+    let hook = cdp_network_hook_js()
+    assert hook.contains("__veinConsole")
+    assert hook.contains("unhandledrejection")
+
+    let payload = """
+    {
+      "url":"https://app.example.com",
+      "title":"Debug",
+      "text_excerpt":"",
+      "elements":[],
+      "webmcp_tools":[],
+      "discovered_apis":[],
+      "console_logs":[
+        {"level":"error","message":"boom 500","source":"app.js:12"},
+        {"level":"warn","message":"slow query","source":"console"}
+      ],
+      "warnings":[]
+    }
+    """
+    let snap = decode_cdp_snapshot(payload, 700)?
+    assert snap.console_logs.len() == 2
+    assert snap.console_logs[0].level == "error"
+    assert snap.console_logs[0].message == "boom 500"
+}
