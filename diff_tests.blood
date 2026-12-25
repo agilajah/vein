@@ -1,0 +1,146 @@
+namespace vein
+
+test "diff detects added modal, changed input, and ignores stable elements" {
+    let prev = PageSnapshot {
+        url: "https://shop.example.com/",
+        title: "Shop",
+        lane: "fast",
+        text_excerpt: "",
+        elements: [
+            ElementRef { ref_id: "@e1", role: "searchbox", name: "Search", tag: "input", selector: "#q", value: "" },
+            ElementRef { ref_id: "@e2", role: "button", name: "Open Cart", tag: "button", selector: "#cart-btn" },
+        ],
+        webmcp_tools: [],
+        warnings: [],
+        needs_js_hint: false,
+        captured_at_ms: 10,
+    }
+    let next = PageSnapshot {
+        url: "https://shop.example.com/",
+        title: "Shop (1)",
+        lane: "fast",
+        text_excerpt: "",
+        elements: [
+            ElementRef { ref_id: "@e1", role: "button", name: "Dismiss Banner", tag: "button", selector: "#banner-x" },
+            ElementRef { ref_id: "@e2", role: "searchbox", name: "Search", tag: "input", selector: "#q", value: "shoes" },
+            ElementRef { ref_id: "@e3", role: "button", name: "Open Cart", tag: "button", selector: "#cart-btn" },
+        ],
+        webmcp_tools: [WebMcpTool { name: "search_shop", description: "Search", input_schema: "{}", read_only: true, consequential: false }],
+        warnings: [],
+        needs_js_hint: false,
+        captured_at_ms: 20,
+    }
+    provide { std.sys.Random.Live } {
+        let d = compute_diff(prev, next)?
+    assert !d.url_changed
+    assert d.title_changed
+    assert d.added.len() == 1
+    assert d.added[0].selector == "#banner-x"
+    assert d.removed.len() == 0
+    assert d.changed.len() == 1
+    assert d.changed[0].detail.contains("shoes")
+    assert d.webmcp_added.len() == 1
+    assert d.webmcp_added[0] == "search_shop"
+    let rendered = render_diff_text(d)
+    assert rendered.contains("+ @e1 [button] \"Dismiss Banner\"")
+        assert rendered.contains("+ webmcp tool: search_shop")
+    }
+}
+
+test "diff of identical snapshots is empty" {
+    let snap = PageSnapshot {
+        url: "https://example.com/",
+        title: "Hi",
+        lane: "fast",
+        text_excerpt: "hello",
+        elements: [ElementRef { ref_id: "@e1", role: "link", name: "Docs", tag: "a", href: "/docs", selector: "a[href=\"/docs\"]" }],
+        webmcp_tools: [],
+        warnings: [],
+        needs_js_hint: false,
+        captured_at_ms: 1,
+    }
+    provide { std.sys.Random.Live } {
+        let d = compute_diff(snap.clone(), snap)?
+        assert !d.url_changed
+        assert !d.title_changed
+        assert d.added.len() == 0
+        assert d.removed.len() == 0
+        assert d.changed.len() == 0
+    }
+}
+
+test "stabilize_refs keeps existing @eN when a new element is inserted above" {
+    let prev = PageSnapshot {
+        url: "http://127.0.0.1:8080/actions.html",
+        title: "Lab",
+        lane: "chrome",
+        text_excerpt: "",
+        elements: [
+            ElementRef { ref_id: "@e1", role: "button", name: "Safe Ping", tag: "button", selector: "#safe" },
+            ElementRef { ref_id: "@e2", role: "button", name: "Confirm Payment", tag: "button", selector: "#pay" },
+            ElementRef { ref_id: "@e3", role: "textbox", name: "Command", tag: "input", selector: "#cmd" },
+        ],
+        webmcp_tools: [],
+        warnings: [],
+        needs_js_hint: false,
+        captured_at_ms: 1,
+    }
+    let next = PageSnapshot {
+        url: "http://127.0.0.1:8080/actions.html",
+        title: "Lab",
+        lane: "chrome",
+        text_excerpt: "",
+        elements: [
+            ElementRef { ref_id: "@e1", role: "button", name: "Safe Ping", tag: "button", selector: "#safe" },
+            ElementRef { ref_id: "@e2", role: "button", name: "Confirm Payment", tag: "button", selector: "#pay" },
+            ElementRef { ref_id: "@e3", role: "button", name: "Download Receipt", tag: "button", selector: "#receipt" },
+            ElementRef { ref_id: "@e4", role: "textbox", name: "Command", tag: "input", selector: "#cmd" },
+        ],
+        webmcp_tools: [],
+        warnings: [],
+        needs_js_hint: false,
+        captured_at_ms: 2,
+    }
+    provide { std.sys.Random.Live } {
+        stabilize_refs(prev, mut next)?
+        assert next.elements[0].ref_id == "@e1"
+        assert next.elements[1].ref_id == "@e2"
+        assert next.elements[2].selector == "#receipt"
+        assert next.elements[2].ref_id == "@e4"
+        assert next.elements[3].selector == "#cmd"
+        assert next.elements[3].ref_id == "@e3"
+    }
+}
+
+test "stabilize_refs resets to @e1 on navigation to a different URL" {
+    let prev = PageSnapshot {
+        url: "https://example.com/a",
+        title: "A",
+        lane: "chrome",
+        text_excerpt: "",
+        elements: [
+            ElementRef { ref_id: "@e5", role: "link", name: "Shared", tag: "a", selector: "#shared" },
+        ],
+        webmcp_tools: [],
+        warnings: [],
+        needs_js_hint: false,
+        captured_at_ms: 1,
+    }
+    let next = PageSnapshot {
+        url: "https://example.com/b",
+        title: "B",
+        lane: "chrome",
+        text_excerpt: "",
+        elements: [
+            ElementRef { ref_id: "@e1", role: "link", name: "Shared", tag: "a", selector: "#shared" },
+        ],
+        webmcp_tools: [],
+        warnings: [],
+        needs_js_hint: false,
+        captured_at_ms: 2,
+    }
+    provide { std.sys.Random.Live } {
+        stabilize_refs(prev, mut next)?
+        assert next.elements[0].ref_id == "@e1"
+    }
+}

@@ -1,0 +1,57 @@
+namespace vein
+
+test "flight recorder persists sessions, steps, diffs, and policy updates" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        let pol = default_policy()
+        let ses = ensure_session("ses-1", "fast", pol)?
+        assert ses.id == "ses-1"
+
+        let snap1 = PageSnapshot {
+            url: "https://example.com/",
+            title: "Home",
+            lane: "fast",
+            text_excerpt: "Welcome",
+            elements: [ElementRef { ref_id: "@e1", role: "link", name: "Docs", tag: "a", href: "/docs" }],
+            webmcp_tools: [],
+            warnings: [],
+            needs_js_hint: false,
+            captured_at_ms: 100,
+        }
+        let seq1 = record_step("ses-1", "open", "https://example.com/", "", snap1.clone(), .None, "safe", false)?
+        assert seq1 == 1
+
+        let snap2 = PageSnapshot {
+            url: "https://example.com/docs",
+            title: "Docs",
+            lane: "fast",
+            text_excerpt: "Guide",
+            elements: [ElementRef { ref_id: "@e1", role: "link", name: "Back", tag: "a", href: "/" }],
+            webmcp_tools: [],
+            warnings: [],
+            needs_js_hint: false,
+            captured_at_ms: 200,
+        }
+        provide { std.sys.Random.Live } {
+            let d = compute_diff(snap1, snap2.clone())?
+            let seq2 = record_step("ses-1", "click", "@e1", "", snap2, .Some(d), "safe", false)?
+            assert seq2 == 2
+        }
+
+        let latest = latest_snapshot("ses-1")?
+        assert latest is .Some(s) && s.url == "https://example.com/docs"
+
+        let steps = list_steps("ses-1")?
+        assert steps.len() == 2
+        let replay = render_replay_text(steps.view_of())
+        assert replay.contains("#1")
+        assert replay.contains("#2")
+        assert replay.contains("diff: url changed")
+
+        let ro = Policy { read_only: true, require_approval_for_high_risk: true, block_private_ips: true, allowed_domains: [], blocked_domains: [] }
+        update_session_policy("ses-1", ro)?
+        let ses2 = ensure_session("ses-1", "fast", default_policy())?
+        let decoded = decode_policy_or_default(ses2.policy_json)
+        assert decoded.read_only
+    }
+}

@@ -1,0 +1,35 @@
+namespace vein
+
+test "resolve relative url handles root, relative, and full urls" {
+    assert resolve_relative_url("https://example.com/docs/intro.html", "/api") == "https://example.com/api"
+    assert resolve_relative_url("https://example.com/docs/intro.html", "next.html") == "https://example.com/docs/next.html"
+    assert resolve_relative_url("https://example.com/docs/", "https://other.org/x") == "https://other.org/x"
+    assert resolve_relative_url("http://127.0.0.1:8080/a/b", "/c") == "http://127.0.0.1:8080/c"
+}
+
+test "fast fetch page parses html via stubbed http client" {
+    let html = "<html><head><title>Docs</title></head><body><a href=\"/next\">Next</a><button>Buy Now</button></body></html>"
+    let headers = http.ClientHeaders.new()
+    headers.append("content-type", "text/html; charset=utf-8")?
+    let cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Url { url: "https://example.com/docs" },
+                reply: .Ok {
+                    status: 200u16,
+                    headers: move headers,
+                    body: std.bytes.of_str(html),
+                },
+            },
+        ],
+    }
+    provide { http.Client.Stub(move cfg) } {
+        let snap = fast_fetch_page("https://example.com/docs", 42)?
+        assert snap.title == "Docs"
+        assert snap.lane == "fast"
+        assert snap.elements.len() == 2
+        assert snap.elements[0].role == "link"
+        assert snap.elements[1].risk == "high"
+    }
+}

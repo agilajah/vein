@@ -1,0 +1,112 @@
+namespace vein
+
+@derive(std.Json, Eq, Show)
+pub struct ElementRef {
+    pub ref_id: str = ""
+    pub role: str = ""
+    pub name: str = ""
+    pub tag: str = ""
+    pub href: str = ""
+    pub value: str = ""
+    pub input_type: str = ""
+    pub selector: str = ""
+    pub disabled: bool = false
+    pub hidden: bool = false
+    pub risk: str = "safe"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WebMcpTool {
+    pub name: str = ""
+    pub description: str = ""
+    pub input_schema: str = ""
+    pub read_only: bool = false
+    pub consequential: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PageSnapshot {
+    pub url: str = ""
+    pub title: str = ""
+    pub lane: str = "fast"
+    pub text_excerpt: str = ""
+    pub elements: Vec<ElementRef> = []
+    pub webmcp_tools: Vec<WebMcpTool> = []
+    pub warnings: Vec<str> = []
+    pub needs_js_hint: bool = false
+    pub captured_at_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DiffChange {
+    pub ref_id: str = ""
+    pub role: str = ""
+    pub name: str = ""
+    pub detail: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PageDiff {
+    pub from_url: str = ""
+    pub to_url: str = ""
+    pub url_changed: bool = false
+    pub title_changed: bool = false
+    pub from_title: str = ""
+    pub to_title: str = ""
+    pub added: Vec<ElementRef> = []
+    pub removed: Vec<ElementRef> = []
+    pub changed: Vec<DiffChange> = []
+    pub webmcp_added: Vec<str> = []
+    pub webmcp_removed: Vec<str> = []
+    pub summary_line: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Policy {
+    pub read_only: bool = false
+    pub require_approval_for_high_risk: bool = true
+    pub block_private_ips: bool = true
+    pub allowed_domains: Vec<str> = []
+    pub blocked_domains: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ActionResult {
+    pub ok: bool = false
+    pub status: str = "ok"
+    pub message: str = ""
+    pub session_id: str = "default"
+    pub step_seq: i64 = 0
+    pub url: str = ""
+    pub title: str = ""
+    pub lane: str = "fast"
+    pub risk: str = "safe"
+    pub warnings: Vec<str> = []
+    pub rendered_map: str = ""
+    pub rendered_diff: str = ""
+    pub webmcp_count: u64 = 0
+}
+
+pub fn default_policy() -> Policy {
+    Policy {
+        read_only: false,
+        require_approval_for_high_risk: true,
+        block_private_ips: true,
+        allowed_domains: [],
+        blocked_domains: [],
+    }
+}
+
+pub fn empty_snapshot(move url: str, move lane: str, now_ms: i64) -> PageSnapshot {
+    PageSnapshot {
+        url: url,
+        title: "",
+        lane: lane,
+        text_excerpt: "",
+        elements: [],
+        webmcp_tools: [],
+        warnings: [],
+        needs_js_hint: false,
+        captured_at_ms: now_ms,
+    }
+}

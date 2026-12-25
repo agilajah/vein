@@ -1,0 +1,220 @@
+namespace vein
+
+pub fn element_key(el: ElementRef) -> str {
+    let sel = el.selector
+    if !sel.is_empty() && !sel.contains("data-vein-idx") && !sel.contains(":nth-of-type") {
+        return "sel:$sel"
+    }
+    "sem:${el.role}|${el.tag}|${el.href}|${el.name}"
+}
+
+priv fn url_without_fragment(url: str) -> str {
+    let h = url.find("#") ?? url.len()
+    let v: view str = url[0..h]
+    v.to_owned()
+}
+
+priv fn parse_ref_num(ref_id: str) -> u64 {
+    if !ref_id.starts_with("@e") || ref_id.len() <= 2 {
+        return 0
+    }
+    let digits: view str = ref_id[2..ref_id.len()]
+    let opt: Option<u64> = try std.num.parse_u64(digits.to_owned())
+    opt ?? 0
+}
+
+pub fn stabilize_refs(prev: PageSnapshot, mut next: PageSnapshot) needs { std.sys.Random } fails { std.sys.IoError } {
+    if url_without_fragment(prev.url) != url_without_fragment(next.url) {
+        return
+    }
+    let prev_refs: std.SecureMap<str, str> = std.SecureMap.new()?
+    let max_num: u64 = 0
+    for i in 0..prev.elements.len() {
+        let el = prev.elements[i]
+        let num = parse_ref_num(el.ref_id)
+        if num > max_num {
+            max_num = num
+        }
+        let key = element_key(el)
+        if !prev_refs.contains_str(key) {
+            prev_refs.insert(move key, el.ref_id.clone())
+        }
+    }
+    let used_refs: std.SecureMap<str, bool> = std.SecureMap.new()?
+    for j in 0..next.elements.len() {
+        let cur = next.elements[j].clone()
+        let key = element_key(cur)
+        let assigned = match prev_refs.get_cloned_str(key) {
+            .Some(old_ref) => {
+                if !used_refs.contains_str(old_ref) {
+                    old_ref
+                } else {
+                    max_num += 1
+                    "@e$max_num"
+                }
+            }
+            .None => {
+                max_num += 1
+                "@e$max_num"
+            }
+        }
+        used_refs.insert(assigned.clone(), true)
+        let updated = ElementRef {
+            ref_id: assigned,
+            role: cur.role,
+            name: cur.name,
+            tag: cur.tag,
+            href: cur.href,
+            value: cur.value,
+            input_type: cur.input_type,
+            selector: cur.selector,
+            disabled: cur.disabled,
+            hidden: cur.hidden,
+            risk: cur.risk,
+        }
+        match (try Vec.replace(mut next.elements, j, move updated)) {
+            .Ok(_) => ()
+            .Err(_) => ()
+        }
+    }
+}
+
+priv fn element_detail_diff(prev: ElementRef, next: ElementRef) -> str {
+    let parts: Vec<str> = []
+    if prev.name != next.name {
+        parts.push("name: \"${prev.name}\" -> \"${next.name}\"")
+    }
+    if prev.value != next.value {
+        parts.push("value: \"${prev.value}\" -> \"${next.value}\"")
+    }
+    if prev.href != next.href {
+        parts.push("href: \"${prev.href}\" -> \"${next.href}\"")
+    }
+    if prev.disabled != next.disabled {
+        parts.push("disabled: ${prev.disabled} -> ${next.disabled}")
+    }
+    if prev.risk != next.risk {
+        parts.push("risk: ${prev.risk} -> ${next.risk}")
+    }
+    std.text.join(parts, "; ")
+}
+
+pub fn compute_diff(prev: PageSnapshot, next: PageSnapshot) -> PageDiff needs { std.sys.Random } fails { std.sys.IoError } {
+    let url_changed = prev.url != next.url
+    let title_changed = prev.title != next.title
+
+    let prev_map: std.SecureMap<str, u64> = std.SecureMap.new()?
+    for i in 0..prev.elements.len() {
+        let key = element_key(prev.elements[i])
+        prev_map.insert(move key, i)
+    }
+
+    let next_map: std.SecureMap<str, u64> = std.SecureMap.new()?
+    for j in 0..next.elements.len() {
+        let key = element_key(next.elements[j])
+        next_map.insert(move key, j)
+    }
+
+    let added: Vec<ElementRef> = []
+    let changed: Vec<DiffChange> = []
+    for j in 0..next.elements.len() {
+        let nel = next.elements[j].clone()
+        let key = element_key(nel)
+        match prev_map.get_cloned(key) {
+            .None => added.push(move nel)
+            .Some(pi) => {
+                let pel = prev.elements[pi].clone()
+                let detail = element_detail_diff(pel, nel)
+                if !detail.is_empty() {
+                    changed.push(DiffChange {
+                        ref_id: nel.ref_id,
+                        role: nel.role,
+                        name: nel.name,
+                        detail: detail,
+                    })
+                }
+            }
+        }
+    }
+
+    let removed: Vec<ElementRef> = []
+    for i in 0..prev.elements.len() {
+        let pel = prev.elements[i].clone()
+        let key = element_key(pel)
+        if !next_map.contains_str(key) {
+            removed.push(move pel)
+        }
+    }
+
+    let prev_tools: std.SecureMap<str, u64> = std.SecureMap.new()?
+    for i in 0..prev.webmcp_tools.len() {
+        prev_tools.insert(prev.webmcp_tools[i].name.clone(), i)
+    }
+    let next_tools: std.SecureMap<str, u64> = std.SecureMap.new()?
+    for j in 0..next.webmcp_tools.len() {
+        next_tools.insert(next.webmcp_tools[j].name.clone(), j)
+    }
+
+    let webmcp_added: Vec<str> = []
+    for j in 0..next.webmcp_tools.len() {
+        let tname = next.webmcp_tools[j].name.clone()
+        if !prev_tools.contains_str(tname) {
+            webmcp_added.push(move tname)
+        }
+    }
+    let webmcp_removed: Vec<str> = []
+    for i in 0..prev.webmcp_tools.len() {
+        let tname = prev.webmcp_tools[i].name.clone()
+        if !next_tools.contains_str(tname) {
+            webmcp_removed.push(move tname)
+        }
+    }
+
+    let url_part = if url_changed { "url changed" } else { "url unchanged" }
+    let summary = "$url_part | +${added.len()} added, -${removed.len()} removed, ~${changed.len()} changed | webmcp: ${next.webmcp_tools.len()} tool(s)"
+
+    PageDiff {
+        from_url: prev.url.clone(),
+        to_url: next.url.clone(),
+        url_changed: url_changed,
+        title_changed: title_changed,
+        from_title: prev.title.clone(),
+        to_title: next.title.clone(),
+        added: move added,
+        removed: move removed,
+        changed: move changed,
+        webmcp_added: move webmcp_added,
+        webmcp_removed: move webmcp_removed,
+        summary_line: summary,
+    }
+}
+
+pub fn render_diff_text(d: PageDiff) -> str {
+    let lines: Vec<str> = []
+    lines.push("DIFF: ${d.summary_line}")
+    if d.url_changed {
+        lines.push("  URL: ${d.from_url} -> ${d.to_url}")
+    }
+    if d.title_changed {
+        lines.push("  TITLE: \"${d.from_title}\" -> \"${d.to_title}\"")
+    }
+    for el in d.added {
+        let label = if el.name.is_empty() { "(unnamed)" } else { "\"${el.name}\"" }
+        lines.push("  + ${el.ref_id} [${el.role}] $label")
+    }
+    for ch in d.changed {
+        let label = if ch.name.is_empty() { "(unnamed)" } else { "\"${ch.name}\"" }
+        lines.push("  ~ ${ch.ref_id} [${ch.role}] $label (${ch.detail})")
+    }
+    for el in d.removed {
+        let label = if el.name.is_empty() { "(unnamed)" } else { "\"${el.name}\"" }
+        lines.push("  - [${el.role}] $label")
+    }
+    for t in d.webmcp_added {
+        lines.push("  + webmcp tool: $t")
+    }
+    for t in d.webmcp_removed {
+        lines.push("  - webmcp tool: $t")
+    }
+    std.text.join(lines, "\n")
+}

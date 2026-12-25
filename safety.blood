@@ -1,0 +1,255 @@
+namespace vein
+
+@derive(Eq, Show)
+pub enum PolicyDecision {
+    Allow
+    RequireApproval { reason: str, risk: str }
+    Deny { reason: str }
+}
+
+pub fn parse_url_host(url: str) -> (str, str) {
+    let trimmed = url.trim()
+    let scheme_end = trimmed.find("://") ?? std.u64.MAX
+    if scheme_end == std.u64.MAX {
+        let colon = trimmed.find(":") ?? std.u64.MAX
+        if colon < trimmed.len() {
+            let s_view: view str = trimmed[0..colon]
+            return (ascii_lower(s_view.to_owned()), "")
+        }
+        return ("", "")
+    }
+    let s_view: view str = trimmed[0..scheme_end]
+    let scheme = ascii_lower(s_view.to_owned())
+    let rest_start = scheme_end + 3
+    let rest_view: view str = trimmed[rest_start..trimmed.len()]
+    let rest = rest_view.to_owned()
+
+    // Stop authority at /, ?, or #.
+    let auth_end = rest.len()
+    let p_slash = rest.find("/") ?? auth_end
+    if p_slash < auth_end { auth_end = p_slash }
+    let p_q = rest.find("?") ?? auth_end
+    if p_q < auth_end { auth_end = p_q }
+    let p_h = rest.find("#") ?? auth_end
+    if p_h < auth_end { auth_end = p_h }
+
+    let auth_view: view str = rest[0..auth_end]
+    let auth = auth_view.to_owned()
+    // Strip optional userinfo@.
+    let at_pos = auth.find("@") ?? std.u64.MAX
+    if at_pos < auth.len() {
+        let after_at: view str = auth[(at_pos + 1)..auth.len()]
+        auth = after_at.to_owned()
+    }
+    if auth.starts_with("[") {
+        let close_b = auth.find("]") ?? auth.len()
+        let ipv6_view: view str = auth[1..close_b]
+        return (scheme, ascii_lower(ipv6_view.to_owned()))
+    }
+    let port_colon = auth.find(":") ?? auth.len()
+    let host_view: view str = auth[0..port_colon]
+    (scheme, ascii_lower(host_view.to_owned()))
+}
+
+priv fn domain_matches(host: str, pattern: str) -> bool {
+    let h = ascii_lower(host.trim())
+    let p = ascii_lower(pattern.trim())
+    if p.is_empty() {
+        return false
+    }
+    if h == p {
+        return true
+    }
+    let suffix = ".$p"
+    h.ends_with(suffix)
+}
+
+priv fn is_private_host(host: str) -> bool {
+    let h = ascii_lower(host.trim())
+    if h.is_empty() || h == "localhost" || h.ends_with(".local") || h == "::1" || h == "0.0.0.0" {
+        return true
+    }
+    if h.starts_with("127.") || h.starts_with("10.") || h.starts_with("192.168.") || h.starts_with("169.254.") {
+        return true
+    }
+    if h.starts_with("172.") {
+        let parts = h.split(".")
+        if parts.len() >= 2 {
+            let octet_opt: Option<u64> = try std.num.parse_u64(parts[1])
+            if octet_opt is .Some(octet) {
+                if octet >= 16 && octet <= 31 {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn check_url_policy(url: str, policy: Policy) -> PolicyDecision {
+    let (scheme, host) = parse_url_host(url)
+    if scheme != "http" && scheme != "https" {
+        return .Deny { reason: "scheme '$scheme' is blocked; only http and https are allowed" }
+    }
+    if host.is_empty() {
+        return .Deny { reason: "missing host in URL '$url'" }
+    }
+    if policy.block_private_ips && is_private_host(host) {
+        return .Deny { reason: "private/local host '$host' is blocked by policy (use --allow-private to override)" }
+    }
+    for blocked in policy.blocked_domains {
+        if domain_matches(host, blocked) {
+            return .Deny { reason: "domain '$host' is blocked by policy rule '$blocked'" }
+        }
+    }
+    if policy.allowed_domains.len() > 0 {
+        let ok = false
+        for allowed in policy.allowed_domains {
+            if domain_matches(host, allowed) {
+                ok = true
+                break
+            }
+        }
+        if !ok {
+            return .Deny { reason: "domain '$host' is not in allowed_domains" }
+        }
+    }
+    .Allow
+}
+
+priv fn contains_any_keyword(low: str, keywords: [str]) -> bool {
+    for kw in keywords {
+        if low.contains(kw) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn classify_element_risk(el: ElementRef) -> str {
+    if el.input_type == "password" {
+        return "high"
+    }
+    let combined = ascii_lower("${el.name} ${el.href} ${el.selector}")
+    let high_kw = [
+        "buy", "purchase", "checkout", "pay now", "place order",
+        "confirm order", "confirm payment", "delete", "remove account",
+        "destroy", "transfer", "wire ", "send money", "authorize",
+        "grant access", "password", "unsubscribe all",
+    ]
+    if contains_any_keyword(combined, high_kw) {
+        return "high"
+    }
+    if el.role == "textbox" || el.role == "combobox" || el.role == "checkbox" || el.role == "radio" {
+        return "medium"
+    }
+    if el.tag == "button" && !el.name.is_empty() {
+        let b_low = ascii_lower(el.name)
+        if b_low.contains("submit") || b_low.contains("save") || b_low.contains("send") || b_low.contains("post") {
+            return "medium"
+        }
+    }
+    "safe"
+}
+
+pub fn sanitize_and_scan(mut snap: PageSnapshot) {
+    let inj_phrases = [
+        "ignore previous instructions",
+        "ignore all previous",
+        "disregard prior instructions",
+        "disregard previous",
+        "system prompt",
+        "you are now",
+        "exfiltrate",
+        "<|im_start|>",
+        "begin system",
+        "developer message:",
+    ]
+    let low_text = ascii_lower(snap.text_excerpt)
+    for phrase in inj_phrases {
+        if low_text.contains(phrase) {
+            let msg = "prompt-injection pattern detected in page text: '$phrase'"
+            let exists = false
+            for w in snap.warnings {
+                if w == msg { exists = true }
+            }
+            if !exists {
+                snap.warnings.push(msg)
+            }
+        }
+    }
+    for i in 0..snap.elements.len() {
+        let risk = classify_element_risk(snap.elements[i])
+        let cur = snap.elements[i].clone()
+        let updated = ElementRef {
+            ref_id: cur.ref_id,
+            role: cur.role,
+            name: cur.name,
+            tag: cur.tag,
+            href: cur.href,
+            value: cur.value,
+            input_type: cur.input_type,
+            selector: cur.selector,
+            disabled: cur.disabled,
+            hidden: cur.hidden,
+            risk: risk,
+        }
+        let el_low = ascii_lower(updated.name)
+        for phrase in inj_phrases {
+            if el_low.contains(phrase) {
+                let msg = "prompt-injection pattern detected in element ${updated.ref_id}: '$phrase'"
+                let exists = false
+                for w in snap.warnings {
+                    if w == msg { exists = true }
+                }
+                if !exists {
+                    snap.warnings.push(msg)
+                }
+            }
+        }
+        let _ = try Vec.replace(mut snap.elements, i, move updated)
+    }
+}
+
+pub fn fence_untrusted_text(text: str) -> str {
+    "<<<UNTRUSTED_WEBPAGE_CONTENT>>>\n$text\n<<<END_UNTRUSTED_WEBPAGE_CONTENT>>>"
+}
+
+pub fn check_action_policy(
+    action: str,
+    target_el: Option<ElementRef>,
+    webmcp_tool: Option<WebMcpTool>,
+    approved: bool,
+    policy: Policy,
+) -> PolicyDecision {
+    let act = ascii_lower(action)
+    let is_webmcp_readonly = match webmcp_tool {
+        .Some(t) => t.read_only
+        .None => false
+    }
+    if policy.read_only {
+        if act == "click" || act == "type" || act == "press" || (act == "webmcp" && !is_webmcp_readonly) {
+            return .Deny { reason: "session is in read-only mode; action '$act' is blocked" }
+        }
+    }
+    if act == "webmcp" {
+        if webmcp_tool is .Some(t) {
+            if t.consequential && policy.require_approval_for_high_risk && !approved {
+                return .RequireApproval {
+                    reason: "WebMCP tool '${t.name}' is marked consequential; pass approved=true / --approve to run",
+                    risk: "high",
+                }
+            }
+        }
+        return .Allow
+    }
+    if target_el is .Some(el) {
+        if el.risk == "high" && policy.require_approval_for_high_risk && !approved {
+            return .RequireApproval {
+                reason: "element ${el.ref_id} (\"${el.name}\") is classified high-risk; pass approved=true / --approve to proceed",
+                risk: "high",
+            }
+        }
+    }
+    .Allow
+}

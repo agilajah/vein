@@ -1,0 +1,57 @@
+namespace vein
+
+test "mcp server handles initialize, tools/list, and tools/call end to end" {
+    let html = "<html><head><title>Portal</title></head><body><a href=\"/next\">Next</a><button>Delete Data</button></body></html>"
+    let h1 = http.ClientHeaders.new()
+    h1.append("content-type", "text/html")?
+    let cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Url { url: "https://example.com/" },
+                reply: .Ok { status: 200u16, headers: move h1, body: std.bytes.of_str(html) },
+            },
+        ],
+    }
+
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.SystemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Dns.Live,
+        http.DnsLookup,
+        sql.sqlite.Memory,
+        http.Client.Stub(move cfg),
+    } {
+        init_schema()?
+
+        let init_reply = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}", .None)
+        assert init_reply is .Some(r) && r.contains("\"name\":\"vein\"")
+
+        let list_reply = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}", .None)
+        assert list_reply is .Some(r)
+            && r.contains("vein_open")
+            && r.contains("vein_act")
+            && r.contains("vein_wait")
+            && r.contains("vein_screenshot")
+            && r.contains("vein_tabs")
+            && r.contains("vein_replay")
+
+        let disc_reply = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"server/discover\",\"params\":{}}", .None)
+        assert disc_reply is .Some(r) && r.contains("2026-07-28") && r.contains("vein_wait") && r.contains("vein_screenshot") && r.contains("vein_tabs")
+
+        let open_reply = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"vein_open\",\"arguments\":{\"url\":\"https://example.com/\",\"session_id\":\"m1\"}}}", .None)
+        assert open_reply is .Some(r) && r.contains("Portal") && r.contains("@e1")
+
+        let act_reply = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"vein_act\",\"arguments\":{\"session_id\":\"m1\",\"action\":\"click\",\"target\":\"@e2\"}}}", .None)
+        assert act_reply is .Some(r) && r.contains("needs_approval") && r.contains("\"isError\":true")
+
+        let pol_reply = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"vein_policy\",\"arguments\":{\"session_id\":\"m1\",\"read_only\":true}}}", .None)
+        assert pol_reply is .Some(r) && r.contains("true")
+    }
+}

@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none" role="img" aria-label="vein logo option 4">
+  <defs>
+    <clipPath id="o4-clip">
+      <rect x="24" y="24" width="80" height="80" rx="12"/>
+    </clipPath>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="#F7F6F2"/>
+  <rect x="1.5" y="1.5" width="125" height="125" rx="26.5" stroke="#0D0D10" stroke-opacity="0.14" stroke-width="2"/>
+  <g clip-path="url(#o4-clip)">
+    <rect x="24" y="24" width="80" height="80" fill="#0D0D10"/>
+    <path d="M24 24H48L64 74L80 24H104L72 104H56L24 24Z" fill="#DC2626"/>
+    <rect x="57" y="24" width="14" height="14" fill="#F7F6F2"/>
+  </g>
+</svg>

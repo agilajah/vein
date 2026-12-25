@@ -1,0 +1,118 @@
+namespace vein
+
+@derive(Eq, Show)
+pub struct FastLaneError {
+    pub message: str
+}
+
+pub fn resolve_relative_url(base_url: str, href: str) -> str {
+    let h = href.trim()
+    if h.is_empty() {
+        return base_url.clone()
+    }
+    if h.starts_with("http://") || h.starts_with("https://") || h.starts_with("javascript:") || h.starts_with("data:") || h.starts_with("mailto:") {
+        return h
+    }
+    if h.starts_with("//") {
+        let (scheme, _) = parse_url_host(base_url)
+        let s = if scheme.is_empty() { "https" } else { scheme }
+        return "$s:$h"
+    }
+    let (scheme, host) = parse_url_host(base_url)
+    if scheme.is_empty() || host.is_empty() {
+        return h
+    }
+    // Extract origin including port if present.
+    let scheme_sep = base_url.find("://") ?? std.u64.MAX
+    let origin = if scheme_sep < base_url.len() {
+        let after = scheme_sep + 3
+        let rest_view: view str = base_url[after..base_url.len()]
+        let rest = rest_view.to_owned()
+        let cut = rest.find("/") ?? rest.len()
+        let pq = rest.find("?") ?? cut
+        if pq < cut { cut = pq }
+        let ph = rest.find("#") ?? cut
+        if ph < cut { cut = ph }
+        let o_view: view str = base_url[0..(after + cut)]
+        o_view.to_owned()
+    } else {
+        "$scheme://$host"
+    }
+    if h.starts_with("/") {
+        return "$origin$h"
+    }
+    if h.starts_with("#") || h.starts_with("?") {
+        let hash_pos = base_url.find("#") ?? base_url.len()
+        let base_no_hash_view: view str = base_url[0..hash_pos]
+        return "${base_no_hash_view.to_owned()}$h"
+    }
+    // Resolve relative path against directory of base_url.
+    let path_start = origin.len()
+    let base_no_q = base_url.find("?") ?? base_url.len()
+    let base_no_h = base_url.find("#") ?? base_no_q
+    if base_no_h < base_no_q { base_no_q = base_no_h }
+    if base_no_q <= path_start {
+        return "$origin/$h"
+    }
+    let path_view: view str = base_url[path_start..base_no_q]
+    let path = path_view.to_owned()
+    let last_slash: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == '/' {
+            last_slash = i
+        }
+    }
+    let dir_view: view str = path[0..(last_slash + 1)]
+    "$origin${dir_view.to_owned()}$h"
+}
+
+pub fn fast_fetch_page(url: str, now_ms: i64) -> PageSnapshot needs { http.Client } fails { FastLaneError } {
+    let req = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout { connect_ms: 8_000, headers_ms: 10_000, total_ms: 15_000, idle_ms: 10_000 })
+        .with_max_response_bytes(2 * 1024 * 1024)
+    let req = req.with_header("User-Agent", "vein/0.1") catch {
+        err => fail FastLaneError { message: "invalid default header: ${std.text.show(err)}" }
+    }
+    let resp = try {
+        http.execute_with_redirects(req, http.RedirectConfig {
+            max_redirects: 8,
+            strip_sensitive_cross_origin: true,
+            allow_https_downgrade: false,
+        })?
+    } catch {
+        err => fail FastLaneError { message: err.describe() }
+    }
+    let final_url = if resp.url.is_empty() { url.clone() } else { resp.url.clone() }
+    let body_str = std.sys.decode_utf8_lossy(resp.body)
+    let ct = ascii_lower(resp.headers.get("content-type") ?? "")
+    let is_html = ct.is_empty() || ct.contains("html") || ct.contains("xml") || body_str.trim().starts_with("<")
+    let snap = if is_html {
+        extract_snapshot(final_url, body_str, "fast", now_ms)
+    } else {
+        let excerpt = if body_str.len() > 2000 {
+            let cut = body_str.floor_char_boundary(2000)
+            let v: view str = body_str[0..cut]
+            let s = v.to_owned()
+            s.push("...")
+            s
+        } else {
+            body_str
+        }
+        PageSnapshot {
+            url: final_url,
+            title: "(non-html response)",
+            lane: "fast",
+            text_excerpt: excerpt,
+            elements: [],
+            webmcp_tools: [],
+            warnings: [],
+            needs_js_hint: false,
+            captured_at_ms: now_ms,
+        }
+    }
+    if resp.status >= 400 {
+        snap.warnings.push("HTTP status ${resp.status}")
+    }
+    sanitize_and_scan(mut snap)
+    snap
+}

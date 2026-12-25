@@ -1,0 +1,897 @@
+namespace vein
+
+priv fn is_ascii_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12u8
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_tag_name_char(b: u8) -> bool {
+    is_ascii_alpha(b) || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == ':'
+}
+
+priv fn to_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        (b.to_u64() + 32).to_u8()
+    } else {
+        b
+    }
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push_byte(to_lower_byte(s.byte(i)))
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn collapse_ws(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let prev_space = true
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if is_ascii_space(b) {
+            if !prev_space {
+                out.push_byte(' ')
+                prev_space = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_space = false
+        }
+    }
+    let raw = out.to_str() ?? ""
+    raw.trim()
+}
+
+priv fn truncate_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut = s.floor_char_boundary(max_bytes)
+    let view_s: view str = s[0..cut]
+    let out = view_s.to_owned()
+    out.push("...")
+    out
+}
+
+priv fn push_unicode_scalar(mut out: std.bytes.Bytes, cp: u64) {
+    if cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+        return
+    }
+    if cp <= 0x7F {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FF {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp <= 0xFFFF {
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+priv fn parse_hex_val(b: u8) -> Option<u64> {
+    if b >= '0' && b <= '9' {
+        .Some((b - '0').to_u64())
+    } else if b >= 'a' && b <= 'f' {
+        .Some((b - 'a').to_u64() + 10)
+    } else if b >= 'A' && b <= 'F' {
+        .Some((b - 'A').to_u64() + 10)
+    } else {
+        .None
+    }
+}
+
+pub fn decode_html_entities(s: str) -> str {
+    if !s.contains("&") {
+        return s.clone()
+    }
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == '&' {
+            let semi = s.find_from(";", i + 1) ?? n
+            if semi < n && semi - i <= 12 {
+                let ent: view str = s[(i + 1)..semi]
+                if ent == "amp" {
+                    out.push_byte('&')
+                    i = semi + 1
+                    continue
+                } else if ent == "lt" {
+                    out.push_byte('<')
+                    i = semi + 1
+                    continue
+                } else if ent == "gt" {
+                    out.push_byte('>')
+                    i = semi + 1
+                    continue
+                } else if ent == "quot" {
+                    out.push_byte('"')
+                    i = semi + 1
+                    continue
+                } else if ent == "apos" {
+                    out.push_byte('\'')
+                    i = semi + 1
+                    continue
+                } else if ent == "nbsp" {
+                    out.push_byte(' ')
+                    i = semi + 1
+                    continue
+                } else if ent.starts_with("#x") || ent.starts_with("#X") {
+                    let ok = ent.len() > 2
+                    let val: u64 = 0
+                    for k in 2..ent.len() {
+                        match parse_hex_val(ent.byte(k)) {
+                            .Some(d) => val = val * 16 + d
+                            .None => ok = false
+                        }
+                    }
+                    if ok {
+                        push_unicode_scalar(mut out, val)
+                        i = semi + 1
+                        continue
+                    }
+                } else if ent.starts_with("#") && ent.len() > 1 {
+                    let ok = true
+                    let val: u64 = 0
+                    for k in 1..ent.len() {
+                        let ch = ent.byte(k)
+                        if ch >= '0' && ch <= '9' {
+                            val = val * 10 + (ch - '0').to_u64()
+                        } else {
+                            ok = false
+                        }
+                    }
+                    if ok {
+                        push_unicode_scalar(mut out, val)
+                        i = semi + 1
+                        continue
+                    }
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv struct HtmlAttr {
+    name: str
+    value: str
+}
+
+priv struct ParsedTag {
+    closing: bool
+    self_closing: bool
+    name: str
+    attrs: Vec<HtmlAttr>
+}
+
+priv fn attr_get(attrs: [HtmlAttr], target: str) -> str {
+    for a in attrs {
+        if a.name == target {
+            return a.value.clone()
+        }
+    }
+    ""
+}
+
+priv fn attr_has(attrs: [HtmlAttr], target: str) -> bool {
+    for a in attrs {
+        if a.name == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_void_tag(name: str) -> bool {
+    name == "area" || name == "base" || name == "br" || name == "col"
+        || name == "embed" || name == "hr" || name == "img" || name == "input"
+        || name == "link" || name == "meta" || name == "param" || name == "source"
+        || name == "track" || name == "wbr"
+}
+
+priv fn is_interactive_role(role: str) -> bool {
+    role == "button" || role == "link" || role == "textbox" || role == "checkbox"
+        || role == "radio" || role == "menuitem" || role == "tab"
+        || role == "combobox" || role == "searchbox" || role == "switch"
+}
+
+priv fn is_style_hidden(style: str) -> bool {
+    let low = ascii_lower(style)
+    let compact = low.replace(" ", "")
+    compact.contains("display:none")
+        || compact.contains("visibility:hidden")
+        || compact.contains("opacity:0;")
+        || compact == "opacity:0"
+        || compact.ends_with("opacity:0")
+        || compact.contains("font-size:0")
+        || compact.contains("clip:rect(0")
+}
+
+priv fn is_tag_hidden(name: str, attrs: [HtmlAttr]) -> bool {
+    if attr_has(attrs, "hidden") {
+        return true
+    }
+    let aria_hidden = ascii_lower(attr_get(attrs, "aria-hidden"))
+    if aria_hidden == "true" {
+        return true
+    }
+    if name == "input" && ascii_lower(attr_get(attrs, "type")) == "hidden" {
+        return true
+    }
+    let style = attr_get(attrs, "style")
+    if !style.is_empty() && is_style_hidden(style) {
+        return true
+    }
+    false
+}
+
+priv fn has_suspicious_phrase(text: str) -> bool {
+    let low = ascii_lower(text)
+    low.contains("ignore previous")
+        || low.contains("ignore all previous")
+        || low.contains("disregard prior")
+        || low.contains("system prompt")
+        || low.contains("you are now")
+        || low.contains("exfiltrate")
+        || low.contains("<|im_start|>")
+        || low.contains("begin system")
+}
+
+priv fn parse_tag_slice(raw: str) -> Option<ParsedTag> {
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n && is_ascii_space(raw.byte(i)) {
+        i += 1
+    }
+    if i >= n {
+        return .None
+    }
+    let closing = false
+    if raw.byte(i) == '/' {
+        closing = true
+        i += 1
+        while i < n && is_ascii_space(raw.byte(i)) {
+            i += 1
+        }
+    }
+    let name_start = i
+    while i < n && is_tag_name_char(raw.byte(i)) {
+        i += 1
+    }
+    if i == name_start {
+        return .None
+    }
+    let name_view: view str = raw[name_start..i]
+    let name = ascii_lower(name_view.to_owned())
+    let attrs: Vec<HtmlAttr> = []
+    let self_closing = false
+
+    while i < n {
+        while i < n && is_ascii_space(raw.byte(i)) {
+            i += 1
+        }
+        if i >= n {
+            break
+        }
+        if raw.byte(i) == '/' {
+            self_closing = true
+            i += 1
+            continue
+        }
+        let a_start = i
+        while i < n && raw.byte(i) != '=' && raw.byte(i) != '/' && !is_ascii_space(raw.byte(i)) {
+            i += 1
+        }
+        if i == a_start {
+            i += 1
+            continue
+        }
+        let a_name_view: view str = raw[a_start..i]
+        let a_name = ascii_lower(a_name_view.to_owned())
+        while i < n && is_ascii_space(raw.byte(i)) {
+            i += 1
+        }
+        let a_val = ""
+        if i < n && raw.byte(i) == '=' {
+            i += 1
+            while i < n && is_ascii_space(raw.byte(i)) {
+                i += 1
+            }
+            if i < n && (raw.byte(i) == '"' || raw.byte(i) == '\'') {
+                let quote = raw.byte(i)
+                i += 1
+                let v_start = i
+                while i < n && raw.byte(i) != quote {
+                    i += 1
+                }
+                let v_view: view str = raw[v_start..i]
+                a_val = decode_html_entities(v_view.to_owned())
+                if i < n {
+                    i += 1
+                }
+            } else {
+                let v_start = i
+                while i < n && !is_ascii_space(raw.byte(i)) && raw.byte(i) != '>' {
+                    i += 1
+                }
+                let v_view: view str = raw[v_start..i]
+                a_val = decode_html_entities(v_view.to_owned())
+            }
+        }
+        attrs.push(HtmlAttr { name: a_name, value: a_val })
+    }
+    .Some(ParsedTag {
+        closing: closing,
+        self_closing: self_closing,
+        name: name,
+        attrs: move attrs,
+    })
+}
+
+priv fn escape_css_attr(s: str) -> str {
+    let out = s.replace("\\", "\\\\")
+    out.replace("\"", "\\\"")
+}
+
+priv fn build_selector(tag: str, attrs: [HtmlAttr], count_for_tag: u64) -> str {
+    let id = attr_get(attrs, "id")
+    if !id.is_empty() {
+        return "#$id"
+    }
+    let name_attr = attr_get(attrs, "name")
+    if !name_attr.is_empty() {
+        return "$tag[name=\"${escape_css_attr(name_attr)}\"]"
+    }
+    let href = attr_get(attrs, "href")
+    if tag == "a" && !href.is_empty() && href.len() <= 80 {
+        return "a[href=\"${escape_css_attr(href)}\"]"
+    }
+    "$tag:nth-of-type($count_for_tag)"
+}
+
+priv fn infer_role(tag: str, attrs: [HtmlAttr]) -> str {
+    let role = ascii_lower(attr_get(attrs, "role"))
+    if is_interactive_role(role) {
+        return role
+    }
+    if tag == "a" && attr_has(attrs, "href") {
+        return "link"
+    }
+    if tag == "button" {
+        return "button"
+    }
+    if tag == "textarea" {
+        return "textbox"
+    }
+    if tag == "select" {
+        return "combobox"
+    }
+    if tag == "input" {
+        let ty = ascii_lower(attr_get(attrs, "type"))
+        if ty == "submit" || ty == "button" || ty == "reset" || ty == "image" {
+            return "button"
+        }
+        if ty == "checkbox" {
+            return "checkbox"
+        }
+        if ty == "radio" {
+            return "radio"
+        }
+        if ty == "search" {
+            return "searchbox"
+        }
+        return "textbox"
+    }
+    ""
+}
+
+priv struct OpenInteractive {
+    tag: str
+    el: ElementRef
+    text_buf: std.bytes.Bytes
+}
+
+@derive(std.Json)
+priv struct WebMcpJsonTool {
+    name: str = ""
+    description: str = ""
+    inputSchema: str = ""
+    input_schema: str = ""
+    readOnly: bool = false
+    read_only: bool = false
+    consequential: bool = false
+}
+
+priv fn parse_webmcp_script_block(raw: str, mut tools: Vec<WebMcpTool>) {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    if trimmed.starts_with("[") {
+        match (try std.json.decode<Vec<WebMcpJsonTool>>(trimmed)) {
+            .Ok(list) => {
+                for t in list {
+                    if !t.name.is_empty() {
+                        let schema = if !t.input_schema.is_empty() {
+                            t.input_schema.clone()
+                        } else if !t.inputSchema.is_empty() {
+                            t.inputSchema.clone()
+                        } else {
+                            "{}"
+                        }
+                        tools.push(WebMcpTool {
+                            name: t.name.clone(),
+                            description: t.description.clone(),
+                            input_schema: schema,
+                            read_only: t.read_only || t.readOnly,
+                            consequential: t.consequential,
+                        })
+                    }
+                }
+            }
+            .Err(_) => ()
+        }
+    } else if trimmed.starts_with("{") {
+        match (try std.json.decode<WebMcpJsonTool>(trimmed)) {
+            .Ok(t) => {
+                if !t.name.is_empty() {
+                    let schema = if !t.input_schema.is_empty() {
+                        t.input_schema.clone()
+                    } else if !t.inputSchema.is_empty() {
+                        t.inputSchema.clone()
+                    } else {
+                        "{}"
+                    }
+                    tools.push(WebMcpTool {
+                        name: t.name.clone(),
+                        description: t.description.clone(),
+                        input_schema: schema,
+                        read_only: t.read_only || t.readOnly,
+                        consequential: t.consequential,
+                    })
+                }
+            }
+            .Err(_) => ()
+        }
+    }
+}
+
+priv fn push_warning_unique(mut warnings: Vec<str>, move msg: str) {
+    for w in warnings {
+        if w == msg {
+            return
+        }
+    }
+    warnings.push(move msg)
+}
+
+pub fn extract_snapshot(url: str, html: str, lane: str, now_ms: i64) -> PageSnapshot {
+    let n = html.len()
+    let i: u64 = 0
+    let title_buf = std.bytes.Bytes.new()
+    let visible_buf = std.bytes.Bytes.new()
+    let hidden_buf = std.bytes.Bytes.new()
+    let noscript_buf = std.bytes.Bytes.new()
+    let raw_block_buf = std.bytes.Bytes.new()
+
+    let in_title = false
+    let in_script = false
+    let in_webmcp_script = false
+    let in_style = false
+    let in_noscript = false
+    let hidden_depth: u64 = 0
+    let hidden_stack: Vec<str> = []
+    let saw_script = false
+    let saw_spa_root = false
+    let stripped_hidden_count: u64 = 0
+
+    let tag_counts: Map<str, u64> = Map.new()
+    let elements: Vec<ElementRef> = []
+    let webmcp_tools: Vec<WebMcpTool> = []
+    let warnings: Vec<str> = []
+    let open_stack: Vec<OpenInteractive> = []
+    let active_webmcp_form_idx: Option<u64> = .None
+    let active_webmcp_props: Vec<str> = []
+
+    while i < n {
+        if html.byte(i) == '<' {
+            if i + 4 <= n {
+                let c4: view str = html[i..(i + 4)]
+                if c4 == "<!--" {
+                    let end_c = html.find_from("-->", i + 4) ?? n
+                    i = if end_c < n { end_c + 3 } else { n }
+                    continue
+                }
+            }
+            let gt = html.find_from(">", i + 1) ?? n
+            if gt >= n {
+                break
+            }
+            let inner: view str = html[(i + 1)..gt]
+            if inner.starts_with("!") || inner.starts_with("?") {
+                i = gt + 1
+                continue
+            }
+            let parsed_opt = parse_tag_slice(inner.to_owned())
+            i = gt + 1
+            let .Some(tag) = parsed_opt else { continue }
+
+            if in_script && !(tag.closing && tag.name == "script") {
+                if in_webmcp_script {
+                    raw_block_buf.push_str("<")
+                    raw_block_buf.push_str(inner.to_owned())
+                    raw_block_buf.push_str(">")
+                }
+                continue
+            }
+            if in_style && !(tag.closing && tag.name == "style") {
+                continue
+            }
+
+            if tag.closing {
+                if tag.name == "title" {
+                    in_title = false
+                } else if tag.name == "script" {
+                    if in_webmcp_script {
+                        let script_txt = raw_block_buf.to_str() ?? ""
+                        parse_webmcp_script_block(script_txt, mut webmcp_tools)
+                        raw_block_buf.clear()
+                    }
+                    in_script = false
+                    in_webmcp_script = false
+                } else if tag.name == "style" {
+                    in_style = false
+                } else if tag.name == "noscript" {
+                    in_noscript = false
+                } else if tag.name == "form" {
+                    if active_webmcp_form_idx is .Some(tidx) {
+                        let props_csv = std.text.join(active_webmcp_props.clone(), ",")
+                        let schema = if props_csv.is_empty() {
+                            "{\"type\":\"object\",\"properties\":{}}"
+                        } else {
+                            "{\"type\":\"object\",\"properties\":{$props_csv}}"
+                        }
+                        if tidx < webmcp_tools.len() {
+                            let cur = webmcp_tools[tidx].clone()
+                            let updated = WebMcpTool {
+                                name: cur.name,
+                                description: cur.description,
+                                input_schema: schema,
+                                read_only: cur.read_only,
+                                consequential: cur.consequential,
+                            }
+                            let _ = try Vec.replace(mut webmcp_tools, tidx, move updated)
+                        }
+                        active_webmcp_form_idx = .None
+                        active_webmcp_props = []
+                    }
+                }
+
+                if hidden_depth > 0 && hidden_stack.len() > 0 {
+                    let top_idx = hidden_stack.len() - 1
+                    if hidden_stack[top_idx] == tag.name {
+                        hidden_stack.truncate(top_idx)
+                        hidden_depth -= 1
+                    }
+                }
+
+                if open_stack.len() > 0 {
+                    let found_idx: Option<u64> = .None
+                    let k = open_stack.len()
+                    while k > 0 {
+                        k -= 1
+                        if open_stack[k].tag == tag.name {
+                            found_idx = .Some(k)
+                            break
+                        }
+                    }
+                    if found_idx is .Some(idx) {
+                        let finished_opt: Option<OpenInteractive> = try open_stack.remove(idx)
+                        let .Some(finished) = finished_opt else { continue }
+                        let txt = collapse_ws(decode_html_entities(finished.text_buf.to_str() ?? ""))
+                        let final_name = if !finished.el.name.is_empty() {
+                            finished.el.name.clone()
+                        } else {
+                            truncate_utf8(txt, 120)
+                        }
+                        if !finished.el.hidden {
+                            let ref_num = elements.len() + 1
+                            elements.push(ElementRef {
+                                ref_id: "@e$ref_num",
+                                role: finished.el.role,
+                                name: final_name,
+                                tag: finished.el.tag,
+                                href: finished.el.href,
+                                value: finished.el.value,
+                                input_type: finished.el.input_type,
+                                selector: finished.el.selector,
+                                disabled: finished.el.disabled,
+                                hidden: false,
+                                risk: "safe",
+                            })
+                        }
+                    }
+                }
+            } else {
+                let tag_hidden = is_tag_hidden(tag.name, tag.attrs.view_of())
+                if tag.name == "title" {
+                    in_title = true
+                } else if tag.name == "script" {
+                    saw_script = true
+                    in_script = true
+                    let ty = ascii_lower(attr_get(tag.attrs.view_of(), "type"))
+                    in_webmcp_script = ty == "application/webmcp+json"
+                    raw_block_buf.clear()
+                    if tag.self_closing {
+                        in_script = false
+                        in_webmcp_script = false
+                    }
+                } else if tag.name == "style" {
+                    in_style = true
+                    if tag.self_closing {
+                        in_style = false
+                    }
+                } else if tag.name == "noscript" {
+                    in_noscript = true
+                    if tag.self_closing {
+                        in_noscript = false
+                    }
+                } else {
+                    if tag.name == "div" || tag.name == "main" {
+                        let id_low = ascii_lower(attr_get(tag.attrs.view_of(), "id"))
+                        if id_low == "root" || id_low == "app" || id_low == "__next" {
+                            saw_spa_root = true
+                        }
+                    }
+                    if tag.name == "form" {
+                        let tool_name = attr_get(tag.attrs.view_of(), "toolname")
+                        if !tool_name.is_empty() {
+                            let tool_desc = attr_get(tag.attrs.view_of(), "tooldescription")
+                            let auto_submit = attr_has(tag.attrs.view_of(), "toolautosubmit")
+                            let tidx = webmcp_tools.len()
+                            webmcp_tools.push(WebMcpTool {
+                                name: tool_name,
+                                description: tool_desc,
+                                input_schema: "{\"type\":\"object\",\"properties\":{}}",
+                                read_only: false,
+                                consequential: auto_submit,
+                            })
+                            active_webmcp_form_idx = .Some(tidx)
+                            active_webmcp_props = []
+                        }
+                    }
+                    if active_webmcp_form_idx is .Some(_) {
+                        if tag.name == "input" || tag.name == "textarea" || tag.name == "select" {
+                            let fname = attr_get(tag.attrs.view_of(), "name")
+                            if !fname.is_empty() {
+                                let pdesc = attr_get(tag.attrs.view_of(), "toolparamdescription")
+                                if pdesc.is_empty() {
+                                    pdesc = attr_get(tag.attrs.view_of(), "placeholder")
+                                }
+                                let ty_low = ascii_lower(attr_get(tag.attrs.view_of(), "type"))
+                                let jtype = if ty_low == "number" { "number" } else if ty_low == "checkbox" { "boolean" } else { "string" }
+                                active_webmcp_props.push("\"${escape_css_attr(fname)}\":{\"type\":\"$jtype\",\"description\":\"${escape_css_attr(pdesc)}\"}")
+                            }
+                        }
+                    }
+
+                    let is_void = tag.self_closing || is_void_tag(tag.name)
+                    if tag_hidden {
+                        stripped_hidden_count += 1
+                        if !is_void {
+                            hidden_depth += 1
+                            hidden_stack.push(tag.name.clone())
+                        }
+                    } else if hidden_depth == 0 {
+                        let role = infer_role(tag.name, tag.attrs.view_of())
+                        if !role.is_empty() {
+                            let cur_count = (tag_counts.lookup(tag.name) ?? 0) + 1
+                            tag_counts.insert(tag.name.clone(), cur_count)
+                            let label = attr_get(tag.attrs.view_of(), "aria-label")
+                            if label.is_empty() {
+                                label = attr_get(tag.attrs.view_of(), "title")
+                            }
+                            if label.is_empty() && tag.name == "input" {
+                                let ty = ascii_lower(attr_get(tag.attrs.view_of(), "type"))
+                                if ty == "submit" || ty == "button" || ty == "reset" {
+                                    label = attr_get(tag.attrs.view_of(), "value")
+                                }
+                                if label.is_empty() {
+                                    label = attr_get(tag.attrs.view_of(), "placeholder")
+                                }
+                                if label.is_empty() {
+                                    label = attr_get(tag.attrs.view_of(), "name")
+                                }
+                            }
+                            if label.is_empty() && (tag.name == "textarea" || tag.name == "select") {
+                                label = attr_get(tag.attrs.view_of(), "placeholder")
+                                if label.is_empty() {
+                                    label = attr_get(tag.attrs.view_of(), "name")
+                                }
+                            }
+                            let href = attr_get(tag.attrs.view_of(), "href")
+                            let val = attr_get(tag.attrs.view_of(), "value")
+                            let input_ty = ascii_lower(attr_get(tag.attrs.view_of(), "type"))
+                            let sel = build_selector(tag.name, tag.attrs.view_of(), cur_count)
+                            let disabled = attr_has(tag.attrs.view_of(), "disabled")
+                            let el = ElementRef {
+                                ref_id: "",
+                                role: role,
+                                name: truncate_utf8(label, 120),
+                                tag: tag.name.clone(),
+                                href: href,
+                                value: val,
+                                input_type: input_ty,
+                                selector: sel,
+                                disabled: disabled,
+                                hidden: false,
+                                risk: "safe",
+                            }
+                            if is_void {
+                                let ref_num = elements.len() + 1
+                                el.ref_id = "@e$ref_num"
+                                elements.push(move el)
+                            } else {
+                                open_stack.push(OpenInteractive {
+                                    tag: tag.name.clone(),
+                                    el: move el,
+                                    text_buf: std.bytes.Bytes.new(),
+                                })
+                            }
+                        }
+                    }
+                    if !is_void && (tag.name == "p" || tag.name == "div" || tag.name == "li" || tag.name == "h1" || tag.name == "h2" || tag.name == "h3" || tag.name == "br") {
+                        if hidden_depth == 0 {
+                            visible_buf.push_byte(' ')
+                        }
+                    }
+                }
+            }
+        } else {
+            let next_lt = html.find_from("<", i) ?? n
+            let chunk_view: view str = html[i..next_lt]
+            let chunk = chunk_view.to_owned()
+            if in_script {
+                if in_webmcp_script {
+                    raw_block_buf.push_str(chunk)
+                }
+            } else if in_style {
+                ()
+            } else if in_title {
+                title_buf.push_str(chunk)
+            } else if in_noscript {
+                noscript_buf.push_str(chunk)
+            } else if hidden_depth > 0 {
+                hidden_buf.push_str(chunk)
+                hidden_buf.push_byte(' ')
+            } else {
+                visible_buf.push_str(chunk)
+                if open_stack.len() > 0 {
+                    let top = open_stack.len() - 1
+                    open_stack[top].text_buf.push_str(chunk)
+                }
+            }
+            i = next_lt
+        }
+    }
+
+    // Flush any unclosed interactive tags gracefully.
+    for finished in open_stack {
+        if !finished.el.hidden {
+            let txt = collapse_ws(decode_html_entities(finished.text_buf.to_str() ?? ""))
+            let final_name = if !finished.el.name.is_empty() {
+                finished.el.name.clone()
+            } else {
+                truncate_utf8(txt, 120)
+            }
+            let ref_num = elements.len() + 1
+            elements.push(ElementRef {
+                ref_id: "@e$ref_num",
+                role: finished.el.role.clone(),
+                name: final_name,
+                tag: finished.el.tag.clone(),
+                href: finished.el.href.clone(),
+                value: finished.el.value.clone(),
+                input_type: finished.el.input_type.clone(),
+                selector: finished.el.selector.clone(),
+                disabled: finished.el.disabled,
+                hidden: false,
+                risk: "safe",
+            })
+        }
+    }
+
+    let title = collapse_ws(decode_html_entities(title_buf.to_str() ?? ""))
+    let text_full = collapse_ws(decode_html_entities(visible_buf.to_str() ?? ""))
+    let text_excerpt = truncate_utf8(text_full, 2000)
+
+    let hidden_text = collapse_ws(decode_html_entities(hidden_buf.to_str() ?? ""))
+    if has_suspicious_phrase(hidden_text) {
+        push_warning_unique(mut warnings, "hidden element contained suspicious instruction-like text and was stripped")
+    } else if stripped_hidden_count > 0 && hidden_text.len() > 0 {
+        push_warning_unique(mut warnings, "stripped $stripped_hidden_count hidden element(s) from page view")
+    }
+
+    let noscript_low = ascii_lower(noscript_buf.to_str() ?? "")
+    let needs_js = (saw_spa_root && saw_script && text_full.len() < 80 && elements.len() <= 1)
+        || (saw_script && noscript_low.contains("enable javascript"))
+        || (saw_script && noscript_low.contains("requires javascript"))
+        || (saw_script && text_full.len() < 30 && elements.len() == 0)
+
+    PageSnapshot {
+        url: url.clone(),
+        title: title,
+        lane: lane.clone(),
+        text_excerpt: text_excerpt,
+        elements: move elements,
+        webmcp_tools: move webmcp_tools,
+        warnings: move warnings,
+        needs_js_hint: needs_js,
+        captured_at_ms: now_ms,
+    }
+}
+
+pub fn render_snapshot_map(snap: PageSnapshot, include_text: bool) -> str {
+    let lines: Vec<str> = []
+    let title_disp = if snap.title.is_empty() { "(untitled)" } else { snap.title.clone() }
+    lines.push("PAGE: $title_disp")
+    lines.push("URL:  ${snap.url} [lane: ${snap.lane}]")
+    if snap.needs_js_hint {
+        lines.push("HINT: Page looks JavaScript-heavy; use --lane chrome for full rendering.")
+    }
+    if snap.warnings.len() > 0 {
+        for w in snap.warnings {
+            lines.push("WARN: $w")
+        }
+    }
+    if snap.webmcp_tools.len() > 0 {
+        lines.push("WEBMCP TOOLS (${snap.webmcp_tools.len()}):")
+        for t in snap.webmcp_tools {
+            let tag = if t.consequential { " [consequential]" } else if t.read_only { " [read-only]" } else { "" }
+            let desc = if t.description.is_empty() { "" } else { " — ${t.description}" }
+            lines.push("  - ${t.name}$tag$desc")
+        }
+    }
+    lines.push("ELEMENTS (${snap.elements.len()}):")
+    for el in snap.elements {
+        let label = if el.name.is_empty() { "(unnamed)" } else { "\"${el.name}\"" }
+        let extra = std.bytes.Bytes.new()
+        if !el.input_type.is_empty() {
+            extra.push_str(" type=${el.input_type}")
+        }
+        if !el.value.is_empty() {
+            extra.push_str(" val=\"${el.value}\"")
+        }
+        if !el.href.is_empty() {
+            extra.push_str(" -> ${el.href}")
+        }
+        if el.disabled {
+            extra.push_str(" [disabled]")
+        }
+        if el.risk == "high" || el.risk == "blocked" {
+            extra.push_str(" [risk:${el.risk}]")
+        }
+        let extra_s = extra.to_str() ?? ""
+        lines.push("  ${el.ref_id} [${el.role}] $label$extra_s")
+    }
+    if include_text && !snap.text_excerpt.is_empty() {
+        lines.push("TEXT:")
+        lines.push(fence_untrusted_text(snap.text_excerpt))
+    }
+    std.text.join(lines, "\n")
+}

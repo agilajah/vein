@@ -1,0 +1,554 @@
+namespace vein
+
+priv struct ErrorSpec {
+    session_id: str
+    status: str
+    message: str
+    risk: str
+}
+
+priv fn find_element_by_ref(snap: PageSnapshot, ref_id: str) -> Option<ElementRef> {
+    for el in snap.elements {
+        if el.ref_id == ref_id {
+            return .Some(el.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_webmcp_tool(snap: PageSnapshot, name: str) -> Option<WebMcpTool> {
+    for t in snap.webmcp_tools {
+        if t.name == name {
+            return .Some(t.clone())
+        }
+    }
+    .None
+}
+
+priv fn error_result(spec: ErrorSpec) -> ActionResult {
+    ActionResult {
+        ok: false,
+        status: spec.status.clone(),
+        message: spec.message.clone(),
+        session_id: spec.session_id.clone(),
+        step_seq: 0,
+        url: "",
+        title: "",
+        lane: "",
+        risk: spec.risk.clone(),
+        warnings: [],
+        rendered_map: "",
+        rendered_diff: "",
+        webmcp_count: 0,
+    }
+}
+
+pub fn close_optional_cdp(move opt: Option<CdpSession>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match move opt {
+        .Some(s) => cdp_session_close(move s)
+        .None => ()
+    }
+}
+
+priv fn take_or_connect_cdp(
+    cdp_base: str,
+    move existing: Option<CdpSession>,
+) -> (Result<CdpSession, CdpError>, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let want = normalize_cdp_base(cdp_base)
+    match move existing {
+        .Some(s) => {
+            if s.base_url == want {
+                return (.Ok(move s), true)
+            }
+            cdp_session_close(move s)
+            (try cdp_session_connect(want), false)
+        }
+        .None => (try cdp_session_connect(want), false)
+    }
+}
+
+priv fn cdp_open_with_retry(
+    cdp_base: str,
+    url: str,
+    ts: i64,
+    move existing: Option<CdpSession>,
+) -> (Result<PageSnapshot, CdpError>, Option<CdpSession>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let (conn_res, was_reused) = take_or_connect_cdp(cdp_base, move existing)
+    match move conn_res {
+        .Err(ce) => (.Err(ce), .None)
+        .Ok(cdp) => {
+            match (try cdp_session_open_and_snapshot(mut cdp, url, ts)) {
+                .Ok(s) => (.Ok(move s), .Some(move cdp))
+                .Err(e) => {
+                    cdp_session_close(move cdp)
+                    if !was_reused {
+                        return (.Err(e), .None)
+                    }
+                    match (try cdp_session_connect(cdp_base)) {
+                        .Err(ce2) => (.Err(ce2), .None)
+                        .Ok(cdp2) => {
+                            match (try cdp_session_open_and_snapshot(mut cdp2, url, ts)) {
+                                .Ok(s2) => (.Ok(move s2), .Some(move cdp2))
+                                .Err(e2) => {
+                                    cdp_session_close(move cdp2)
+                                    (.Err(e2), .None)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn cdp_action_with_retry(
+    cdp_base: str,
+    act: str,
+    selector: str,
+    value: str,
+    ts: i64,
+    move existing: Option<CdpSession>,
+) -> (Result<(str, PageSnapshot), CdpError>, Option<CdpSession>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let (conn_res, was_reused) = take_or_connect_cdp(cdp_base, move existing)
+    match move conn_res {
+        .Err(ce) => (.Err(ce), .None)
+        .Ok(cdp) => {
+            match (try cdp_session_action_and_snapshot(mut cdp, act, selector, value, ts)) {
+                .Ok(pair) => (.Ok(move pair), .Some(move cdp))
+                .Err(e) => {
+                    cdp_session_close(move cdp)
+                    if !was_reused {
+                        return (.Err(e), .None)
+                    }
+                    match (try cdp_session_connect(cdp_base)) {
+                        .Err(ce2) => (.Err(ce2), .None)
+                        .Ok(cdp2) => {
+                            match (try cdp_session_action_and_snapshot(mut cdp2, act, selector, value, ts)) {
+                                .Ok(pair2) => (.Ok(move pair2), .Some(move cdp2))
+                                .Err(e2) => {
+                                    cdp_session_close(move cdp2)
+                                    (.Err(e2), .None)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn cdp_wait_with_retry(
+    cdp_base: str,
+    target: str,
+    timeout_ms: u64,
+    ts: i64,
+    move existing: Option<CdpSession>,
+) -> (Result<PageSnapshot, CdpError>, Option<CdpSession>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let (conn_res, was_reused) = take_or_connect_cdp(cdp_base, move existing)
+    match move conn_res {
+        .Err(ce) => (.Err(ce), .None)
+        .Ok(cdp) => {
+            match (try cdp_session_wait_and_snapshot(mut cdp, target, timeout_ms, ts)) {
+                .Ok(s) => (.Ok(move s), .Some(move cdp))
+                .Err(e) => {
+                    cdp_session_close(move cdp)
+                    if !was_reused {
+                        return (.Err(e), .None)
+                    }
+                    match (try cdp_session_connect(cdp_base)) {
+                        .Err(ce2) => (.Err(ce2), .None)
+                        .Ok(cdp2) => {
+                            match (try cdp_session_wait_and_snapshot(mut cdp2, target, timeout_ms, ts)) {
+                                .Ok(s2) => (.Ok(move s2), .Some(move cdp2))
+                                .Err(e2) => {
+                                    cdp_session_close(move cdp2)
+                                    (.Err(e2), .None)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn is_editable_element(el: ElementRef) -> bool {
+    if el.tag == "textarea" || el.tag == "select" {
+        return true
+    }
+    if el.tag == "input" {
+        let ty = ascii_lower(el.input_type)
+        return ty != "submit" && ty != "button" && ty != "reset" && ty != "checkbox" && ty != "radio" && ty != "image"
+    }
+    el.role == "textbox" || el.role == "searchbox" || el.role == "combobox"
+}
+
+priv fn stabilize_against_prev(prev: PageSnapshot, mut next: PageSnapshot) needs { std.sys.Random } {
+    match (try stabilize_refs(prev, mut next)) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+}
+
+pub fn open_url_warm(
+    session_id: str,
+    url: str,
+    lane_pref: str,
+    cdp_url_opt: Option<str>,
+    allow_private_override: bool,
+    include_text: bool,
+    move warm_cdp: Option<CdpSession>,
+) -> (ActionResult, Option<CdpSession>) needs { sql.Db, http.Client, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup } {
+    let ses_opt: Option<SessionRecord> = try ensure_session(session_id, "fast", default_policy())
+    let .Some(ses) = ses_opt else {
+        return (error_result(ErrorSpec { session_id: session_id.clone(), status: "error", message: "failed to load or create session", risk: "safe" }), move warm_cdp)
+    }
+    let pol = decode_policy_or_default(ses.policy_json)
+    if allow_private_override {
+        pol.block_private_ips = false
+        let _ = try update_session_policy(session_id, pol.clone())
+    }
+    match check_url_policy(url, pol) {
+        .Deny { reason } => return (error_result(ErrorSpec { session_id: session_id.clone(), status: "denied", message: reason, risk: "blocked" }), move warm_cdp)
+        .RequireApproval { reason, risk } => return (error_result(ErrorSpec { session_id: session_id.clone(), status: "needs_approval", message: reason, risk: risk }), move warm_cdp)
+        .Allow => ()
+    }
+
+    let prev_opt: Option<PageSnapshot> = match (try latest_snapshot(session_id)) {
+        .Ok(o) => o
+        .Err(_) => .None
+    }
+    let ts = now_millis()
+    let lane_mode = ascii_lower(lane_pref)
+    if lane_mode.is_empty() {
+        lane_mode = "auto"
+    }
+
+    let (fetch_res, next_warm): (Result<PageSnapshot, str>, Option<CdpSession>) = if lane_mode == "chrome" {
+        match cdp_url_opt {
+            .Some(cdp_base) => {
+                let (r, w) = cdp_open_with_retry(cdp_base, url, ts, move warm_cdp)
+                match r {
+                    .Ok(s) => (.Ok(move s), move w)
+                    .Err(e) => (.Err(e.message), move w)
+                }
+            }
+            .None => (.Err("Chrome lane requires --cdp URL (or run `vein chrome start` first)"), move warm_cdp)
+        }
+    } else {
+        match (try fast_fetch_page(url, ts)) {
+            .Err(e) => (.Err(e.message), move warm_cdp)
+            .Ok(fast_snap) => {
+                if lane_mode == "auto" && fast_snap.needs_js_hint {
+                    match cdp_url_opt {
+                        .Some(cdp_base) => {
+                            let (r, w) = cdp_open_with_retry(cdp_base, url, ts, move warm_cdp)
+                            match r {
+                                .Ok(cs) => (.Ok(move cs), move w)
+                                .Err(_) => (.Ok(move fast_snap), move w)
+                            }
+                        }
+                        .None => (.Ok(move fast_snap), move warm_cdp)
+                    }
+                } else {
+                    (.Ok(move fast_snap), move warm_cdp)
+                }
+            }
+        }
+    }
+
+    let snap = match fetch_res {
+        .Ok(s) => move s
+        .Err(msg) => return (error_result(ErrorSpec { session_id: session_id.clone(), status: "error", message: msg, risk: "safe" }), move next_warm)
+    }
+
+    let diff_opt: Option<PageDiff> = .None
+    if prev_opt is .Some(prev) {
+        stabilize_against_prev(prev, mut snap)
+        diff_opt = try compute_diff(prev, snap.clone())
+    }
+    let seq = record_step(session_id, "open", url, "", snap.clone(), diff_opt.clone(), "safe", false) ?? 0
+    let rendered_diff = match diff_opt {
+        .Some(d) => render_diff_text(d)
+        .None => ""
+    }
+    let rendered_map = render_snapshot_map(snap, include_text)
+    (ActionResult {
+        ok: true,
+        status: "ok",
+        message: "opened ${snap.url}",
+        session_id: session_id.clone(),
+        step_seq: seq,
+        url: snap.url,
+        title: snap.title,
+        lane: snap.lane,
+        risk: "safe",
+        warnings: snap.warnings,
+        rendered_map: rendered_map,
+        rendered_diff: rendered_diff,
+        webmcp_count: snap.webmcp_tools.len(),
+    }, move next_warm)
+}
+
+pub fn open_url(
+    session_id: str,
+    url: str,
+    lane_pref: str,
+    cdp_url_opt: Option<str>,
+    allow_private_override: bool,
+    include_text: bool,
+) -> ActionResult needs { sql.Db, http.Client, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup } {
+    let (res, warm) = open_url_warm(session_id, url, lane_pref, cdp_url_opt, allow_private_override, include_text, .None)
+    close_optional_cdp(move warm)
+    res
+}
+
+pub fn perform_action_warm(
+    session_id: str,
+    action: str,
+    target: str,
+    value: str,
+    approved: bool,
+    cdp_url_opt: Option<str>,
+    move warm_cdp: Option<CdpSession>,
+) -> (ActionResult, Option<CdpSession>) needs { sql.Db, http.Client, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup } {
+    let ses_opt: Option<SessionRecord> = try ensure_session(session_id, "fast", default_policy())
+    let .Some(ses) = ses_opt else {
+        return (error_result(ErrorSpec { session_id: session_id.clone(), status: "error", message: "failed to load session", risk: "safe" }), move warm_cdp)
+    }
+    let pol = decode_policy_or_default(ses.policy_json)
+    let prev_opt: Option<PageSnapshot> = match (try latest_snapshot(session_id)) {
+        .Ok(o) => o
+        .Err(_) => .None
+    }
+    let .Some(prev) = prev_opt else {
+        return (error_result(ErrorSpec { session_id: session_id.clone(), status: "error", message: "no active page in session '$session_id'; run `vein open <url>` first", risk: "safe" }), move warm_cdp)
+    }
+
+    let act = ascii_lower(action)
+    let el_opt: Option<ElementRef> = .None
+    let tool_opt: Option<WebMcpTool> = .None
+    let selector = ""
+    let risk = "safe"
+
+    if act == "webmcp" {
+        tool_opt = find_webmcp_tool(prev, target)
+        let .Some(t) = tool_opt else {
+            return (error_result(ErrorSpec { session_id: session_id.clone(), status: "error", message: "WebMCP tool '$target' not found on current page", risk: "safe" }), move warm_cdp)
+        }
+        selector = t.name.clone()
+        risk = if t.consequential { "high" } else { "safe" }
+    } else if !target.is_empty() {
+        el_opt = find_element_by_ref(prev, target)
+        let .Some(el) = el_opt else {
+            return (error_result(ErrorSpec { session_id: session_id.clone(), status: "error", message: "element ref '$target' not found on current page", risk: "safe" }), move warm_cdp)
+        }
+        selector = el.selector.clone()
+        risk = el.risk.clone()
+    }
+
+    if act == "type" {
+        if el_opt is .Some(el) {
+            if !is_editable_element(el) {
+                return (error_result(ErrorSpec {
+                    session_id: session_id.clone(),
+                    status: "error",
+                    message: "cannot type into non-editable element ${el.ref_id} ([${el.role}] \"${el.name}\"); target an input, textarea, or textbox instead",
+                    risk: risk,
+                }), move warm_cdp)
+            }
+        }
+    }
+
+    match check_action_policy(act, el_opt.clone(), tool_opt.clone(), approved, pol.clone()) {
+        .Deny { reason } => return (error_result(ErrorSpec { session_id: session_id.clone(), status: "denied", message: reason, risk: "blocked" }), move warm_cdp)
+        .RequireApproval { reason, risk: r } => return (error_result(ErrorSpec { session_id: session_id.clone(), status: "needs_approval", message: reason, risk: r }), move warm_cdp)
+        .Allow => ()
+    }
+
+    let ts = now_millis()
+    let is_fast_link = match el_opt {
+        .Some(el) => act == "click" && el.role == "link" && !el.href.is_empty() && (prev.lane == "fast" || cdp_url_opt.is_none())
+        .None => false
+    }
+
+    let (act_res, next_warm): (Result<(str, PageSnapshot), str>, Option<CdpSession>) = if is_fast_link {
+        let .Some(el) = el_opt else {
+            return (error_result(ErrorSpec { session_id: session_id.clone(), status: "error", message: "missing element", risk: risk }), move warm_cdp)
+        }
+        let next_url = resolve_relative_url(prev.url, el.href)
+        match check_url_policy(next_url, pol) {
+            .Deny { reason } => return (error_result(ErrorSpec { session_id: session_id.clone(), status: "denied", message: reason, risk: "blocked" }), move warm_cdp)
+            .RequireApproval { reason, risk: r } => return (error_result(ErrorSpec { session_id: session_id.clone(), status: "needs_approval", message: reason, risk: r }), move warm_cdp)
+            .Allow => ()
+        }
+        match (try fast_fetch_page(next_url, ts)) {
+            .Ok(s) => (.Ok(("followed link $target -> $next_url", move s)), move warm_cdp)
+            .Err(e) => (.Err(e.message), move warm_cdp)
+        }
+    } else {
+        match cdp_url_opt {
+            .Some(cdp_base) => {
+                let (r, w) = cdp_action_with_retry(cdp_base, act, selector, value, ts, move warm_cdp)
+                match move r {
+                    .Ok(pair) => {
+                        let (out_txt, s) = move pair
+                        let msg = if out_txt.is_empty() { "executed $act $target" } else { out_txt }
+                        (.Ok((msg, move s)), move w)
+                    }
+                    .Err(e) => (.Err(e.message), move w)
+                }
+            }
+            .None => (.Err("Action '$act' on '$target' needs a live Chrome lane. Start one with `vein chrome start` and pass --cdp http://127.0.0.1:9222."), move warm_cdp)
+        }
+    }
+
+    let (outcome_msg, next) = match move act_res {
+        .Ok(pair) => move pair
+        .Err(err_msg) => return (error_result(ErrorSpec { session_id: session_id.clone(), status: "error", message: err_msg, risk: risk }), move next_warm)
+    }
+
+    stabilize_against_prev(prev, mut next)
+    let diff_opt: Option<PageDiff> = try compute_diff(prev, next.clone())
+    let seq = record_step(session_id, act, target, value, next.clone(), diff_opt.clone(), risk, approved) ?? 0
+    let rendered_diff = match diff_opt {
+        .Some(d) => render_diff_text(d)
+        .None => ""
+    }
+    let rendered_map = render_snapshot_map(next, false)
+    (ActionResult {
+        ok: true,
+        status: "ok",
+        message: outcome_msg,
+        session_id: session_id.clone(),
+        step_seq: seq,
+        url: next.url,
+        title: next.title,
+        lane: next.lane,
+        risk: risk,
+        warnings: next.warnings,
+        rendered_map: rendered_map,
+        rendered_diff: rendered_diff,
+        webmcp_count: next.webmcp_tools.len(),
+    }, move next_warm)
+}
+
+pub fn perform_action(
+    session_id: str,
+    action: str,
+    target: str,
+    value: str,
+    approved: bool,
+    cdp_url_opt: Option<str>,
+) -> ActionResult needs { sql.Db, http.Client, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup } {
+    let (res, warm) = perform_action_warm(session_id, action, target, value, approved, cdp_url_opt, .None)
+    close_optional_cdp(move warm)
+    res
+}
+
+pub fn wait_for_warm(
+    session_id: str,
+    target: str,
+    timeout_ms: u64,
+    cdp_url_opt: Option<str>,
+    move warm_cdp: Option<CdpSession>,
+) -> (ActionResult, Option<CdpSession>) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup } {
+    let .Some(cdp_base) = cdp_url_opt else {
+        return (error_result(ErrorSpec { session_id: session_id.clone(), status: "error", message: "wait requires --cdp URL (live Chrome lane)", risk: "safe" }), move warm_cdp)
+    }
+    let prev_opt: Option<PageSnapshot> = match (try latest_snapshot(session_id)) {
+        .Ok(o) => o
+        .Err(_) => .None
+    }
+    let ts = now_millis()
+    let (wait_res, next_warm) = cdp_wait_with_retry(cdp_base, target, timeout_ms, ts, move warm_cdp)
+    let snap = match move wait_res {
+        .Ok(s) => move s
+        .Err(e) => return (error_result(ErrorSpec { session_id: session_id.clone(), status: "error", message: e.message, risk: "safe" }), move next_warm)
+    }
+    let diff_opt: Option<PageDiff> = .None
+    if prev_opt is .Some(prev) {
+        stabilize_against_prev(prev, mut snap)
+        diff_opt = try compute_diff(prev, snap.clone())
+    }
+    let seq = record_step(session_id, "wait", target, "", snap.clone(), diff_opt.clone(), "safe", false) ?? 0
+    let rendered_diff = match diff_opt {
+        .Some(d) => render_diff_text(d)
+        .None => ""
+    }
+    let rendered_map = render_snapshot_map(snap, false)
+    (ActionResult {
+        ok: true,
+        status: "ok",
+        message: "matched '$target'",
+        session_id: session_id.clone(),
+        step_seq: seq,
+        url: snap.url,
+        title: snap.title,
+        lane: snap.lane,
+        risk: "safe",
+        warnings: snap.warnings,
+        rendered_map: rendered_map,
+        rendered_diff: rendered_diff,
+        webmcp_count: snap.webmcp_tools.len(),
+    }, move next_warm)
+}
+
+pub fn screenshot_warm(
+    cdp_url_opt: Option<str>,
+    move warm_cdp: Option<CdpSession>,
+) -> (Result<str, str>, Option<CdpSession>) needs { std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup } {
+    let .Some(cdp_base) = cdp_url_opt else {
+        return (.Err("screenshot requires --cdp URL (live Chrome lane)"), move warm_cdp)
+    }
+    let (conn_res, was_reused) = take_or_connect_cdp(cdp_base, move warm_cdp)
+    match move conn_res {
+        .Err(ce) => (.Err(ce.message), .None)
+        .Ok(cdp) => {
+            match (try cdp_session_screenshot_b64(mut cdp)) {
+                .Ok(b64) => (.Ok(b64), .Some(move cdp))
+                .Err(e) => {
+                    cdp_session_close(move cdp)
+                    if !was_reused {
+                        return (.Err(e.message), .None)
+                    }
+                    match (try cdp_session_connect(cdp_base)) {
+                        .Err(ce2) => (.Err(ce2.message), .None)
+                        .Ok(cdp2) => {
+                            match (try cdp_session_screenshot_b64(mut cdp2)) {
+                                .Ok(b642) => (.Ok(b642), .Some(move cdp2))
+                                .Err(e2) => {
+                                    cdp_session_close(move cdp2)
+                                    (.Err(e2.message), .None)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn render_action_result(res: ActionResult, include_map: bool) -> str {
+    let lines: Vec<str> = []
+    if !res.ok {
+        lines.push("[${res.status}] ${res.message}")
+        return std.text.join(lines, "\n")
+    }
+    lines.push("[ok] step #${res.step_seq} | ${res.message}")
+    if !res.rendered_diff.is_empty() {
+        lines.push(res.rendered_diff.clone())
+    }
+    if include_map && !res.rendered_map.is_empty() {
+        lines.push(res.rendered_map.clone())
+    } else if res.warnings.len() > 0 {
+        for w in res.warnings {
+            lines.push("WARN: $w")
+        }
+    }
+    std.text.join(lines, "\n")
+}

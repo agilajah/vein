@@ -1,0 +1,165 @@
+namespace vein
+
+@derive(sql.Row, Eq, Show)
+pub struct SessionRecord {
+    pub id: str
+    pub name: str
+    pub lane: str
+    pub current_url: str
+    pub policy_json: str
+    pub created_at_ms: i64
+    pub updated_at_ms: i64
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct StepRecord {
+    pub id: i64
+    pub session_id: str
+    pub seq: i64
+    pub action_kind: str
+    pub target: str
+    pub value: str
+    pub url: str
+    pub title: str
+    pub lane: str
+    pub risk: str
+    pub approved: i64
+    pub snapshot_json: str
+    pub diff_json: str
+    pub warnings_json: str
+    pub created_at_ms: i64
+}
+
+pub fn now_millis() -> i64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() / 1_000_000).to_i64()
+}
+
+pub fn init_schema() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("""
+        CREATE TABLE IF NOT EXISTS vein_sessions (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            lane TEXT NOT NULL,
+            current_url TEXT NOT NULL,
+            policy_json TEXT NOT NULL,
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS vein_steps (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            action_kind TEXT NOT NULL,
+            target TEXT NOT NULL,
+            value TEXT NOT NULL,
+            url TEXT NOT NULL,
+            title TEXT NOT NULL,
+            lane TEXT NOT NULL,
+            risk TEXT NOT NULL,
+            approved INTEGER NOT NULL,
+            snapshot_json TEXT NOT NULL,
+            diff_json TEXT NOT NULL,
+            warnings_json TEXT NOT NULL,
+            created_at_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_vein_steps_session_seq ON vein_steps(session_id, seq);
+    """)?
+}
+
+pub fn ensure_session(id: str, lane: str, policy: Policy) -> SessionRecord needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let existing = sql"SELECT id, name, lane, current_url, policy_json, created_at_ms, updated_at_ms FROM vein_sessions WHERE id = $id".query_opt<SessionRecord>()?
+    if existing is .Some(rec) {
+        return rec
+    }
+    let ts = now_millis()
+    let pol_json = std.json.encode<Policy>(policy)
+    let _ = sql"INSERT INTO vein_sessions(id, name, lane, current_url, policy_json, created_at_ms, updated_at_ms) VALUES($id, $id, $lane, ${""}, $pol_json, $ts, $ts)".exec()?
+    SessionRecord {
+        id: id.clone(),
+        name: id.clone(),
+        lane: lane.clone(),
+        current_url: "",
+        policy_json: pol_json,
+        created_at_ms: ts,
+        updated_at_ms: ts,
+    }
+}
+
+pub fn decode_policy_or_default(policy_json: str) -> Policy {
+    let opt: Option<Policy> = try std.json.decode<Policy>(policy_json)
+    opt ?? default_policy()
+}
+
+pub fn update_session_policy(id: str, policy: Policy) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let ts = now_millis()
+    let pol_json = std.json.encode<Policy>(policy)
+    let _ = sql"UPDATE vein_sessions SET policy_json = $pol_json, updated_at_ms = $ts WHERE id = $id".exec()?
+}
+
+pub fn list_sessions() -> Vec<SessionRecord> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, name, lane, current_url, policy_json, created_at_ms, updated_at_ms FROM vein_sessions ORDER BY updated_at_ms DESC".query_as<SessionRecord>()?
+}
+
+pub fn latest_step(session_id: str) -> Option<StepRecord> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, session_id, seq, action_kind, target, value, url, title, lane, risk, approved, snapshot_json, diff_json, warnings_json, created_at_ms FROM vein_steps WHERE session_id = $session_id ORDER BY seq DESC LIMIT 1".query_opt<StepRecord>()?
+}
+
+pub fn latest_snapshot(session_id: str) -> Option<PageSnapshot> needs { sql.Db } fails { sql.Error } {
+    let step_opt = latest_step(session_id)?
+    let .Some(step) = step_opt else { return .None }
+    let snap_opt: Option<PageSnapshot> = try std.json.decode<PageSnapshot>(step.snapshot_json)
+    snap_opt
+}
+
+pub fn record_step(
+    session_id: str,
+    action_kind: str,
+    target: str,
+    value: str,
+    snap: PageSnapshot,
+    diff_opt: Option<PageDiff>,
+    risk: str,
+    approved: bool,
+) -> i64 needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let max_seq_opt = sql"SELECT MAX(seq) FROM vein_steps WHERE session_id = $session_id".scalar_opt<i64>()?
+    let seq = (max_seq_opt ?? 0) + 1
+    let ts = now_millis()
+    let snap_json = std.json.encode<PageSnapshot>(snap)
+    let diff_json = match diff_opt {
+        .Some(d) => std.json.encode<PageDiff>(d)
+        .None => ""
+    }
+    let warnings_json = std.json.encode<Vec<str>>(snap.warnings)
+    let app_i: i64 = if approved { 1 } else { 0 }
+
+    let _ = sql"INSERT INTO vein_steps(session_id, seq, action_kind, target, value, url, title, lane, risk, approved, snapshot_json, diff_json, warnings_json, created_at_ms) VALUES($session_id, $seq, $action_kind, $target, $value, ${snap.url}, ${snap.title}, ${snap.lane}, $risk, $app_i, $snap_json, $diff_json, $warnings_json, $ts)".exec()?
+    let _ = sql"UPDATE vein_sessions SET lane = ${snap.lane}, current_url = ${snap.url}, updated_at_ms = $ts WHERE id = $session_id".exec()?
+    seq
+}
+
+pub fn list_steps(session_id: str) -> Vec<StepRecord> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, session_id, seq, action_kind, target, value, url, title, lane, risk, approved, snapshot_json, diff_json, warnings_json, created_at_ms FROM vein_steps WHERE session_id = $session_id ORDER BY seq ASC".query_as<StepRecord>()?
+}
+
+pub fn get_step(session_id: str, seq: i64) -> Option<StepRecord> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, session_id, seq, action_kind, target, value, url, title, lane, risk, approved, snapshot_json, diff_json, warnings_json, created_at_ms FROM vein_steps WHERE session_id = $session_id AND seq = $seq LIMIT 1".query_opt<StepRecord>()?
+}
+
+pub fn render_replay_text(steps: [StepRecord]) -> str {
+    if steps.len() == 0 {
+        return "No recorded steps in this session."
+    }
+    let lines: Vec<str> = []
+    for s in steps {
+        let app_tag = if s.approved == 1 { " [approved]" } else { "" }
+        let tgt = if s.target.is_empty() { "" } else { " ${s.target}" }
+        lines.push("#${s.seq} [${s.lane}|${s.risk}]$app_tag ${s.action_kind}$tgt -> ${s.url} (\"${s.title}\")")
+        if !s.diff_json.is_empty() {
+            let d_opt: Option<PageDiff> = try std.json.decode<PageDiff>(s.diff_json)
+            if d_opt is .Some(d) {
+                lines.push("    diff: ${d.summary_line}")
+            }
+        }
+    }
+    std.text.join(lines, "\n")
+}
