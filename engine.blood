@@ -5,6 +5,7 @@ pub struct OpenCdpOpts {
     pub auto_start: bool = false
     pub profile: str = "default"
     pub headed: bool = false
+    pub engine: str = "chrome"
 }
 
 priv struct ErrorSpec {
@@ -299,7 +300,7 @@ pub fn open_url_warm(
             .Some(u) => .Ok(u.clone())
             .None => {
                 if cdp_opts.auto_start {
-                    match (try resolve_or_autostart_cdp_profile(.None, cdp_opts.profile, cdp_opts.headed)) {
+                    match (try resolve_or_autostart_cdp_engine(.None, cdp_opts.engine, cdp_opts.profile, cdp_opts.headed)) {
                         .Ok(u) => .Ok(u)
                         .Err(e) => .Err(e.message)
                     }
@@ -327,7 +328,7 @@ pub fn open_url_warm(
                         .Some(u) => .Some(u.clone())
                         .None => {
                             if cdp_opts.auto_start {
-                                match (try resolve_or_autostart_cdp_profile(.None, cdp_opts.profile, cdp_opts.headed)) {
+                                match (try resolve_or_autostart_cdp_engine(.None, cdp_opts.engine, cdp_opts.profile, cdp_opts.headed)) {
                                     .Ok(u) => .Some(u)
                                     .Err(_) => .None
                                 }
@@ -719,4 +720,271 @@ pub fn render_action_result(res: ActionResult, include_map: bool) -> str {
         }
     }
     std.text.join(lines, "\n")
+}
+
+priv fn resolve_handoff_port(profile: str) -> u16 needs { std.sys.Env } {
+    let port: u16 = profile_default_port(profile)
+    if std.sys.Env.var("VEIN_CDP_PORT") is .Some(ps) {
+        let p_opt: Option<u64> = try std.num.parse_u64(ps)
+        if p_opt is .Some(p) {
+            if p > 0 && p <= 65535 {
+                port = p.to_u16()
+            }
+        }
+    }
+    port
+}
+
+priv fn cdp_api_call_with_retry(
+    cdp_base: str,
+    preferred_tab_id: Option<str>,
+    method: str,
+    url: str,
+    body_json: str,
+    move existing: Option<CdpSession>,
+) -> (Result<ApiCallResult, CdpError>, Option<CdpSession>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let (conn_res, was_reused) = take_or_connect_cdp(cdp_base, preferred_tab_id, move existing)
+    match move conn_res {
+        .Err(ce) => (.Err(ce), .None)
+        .Ok(cdp) => {
+            match (try cdp_session_api_call(mut cdp, method, url, body_json)) {
+                .Ok(r) => (.Ok(move r), .Some(move cdp))
+                .Err(e) => {
+                    cdp_session_close(move cdp)
+                    if !was_reused {
+                        return (.Err(e), .None)
+                    }
+                    match (try cdp_session_connect_tab(cdp_base, preferred_tab_id)) {
+                        .Err(ce2) => (.Err(ce2), .None)
+                        .Ok(cdp2) => {
+                            match (try cdp_session_api_call(mut cdp2, method, url, body_json)) {
+                                .Ok(r2) => (.Ok(move r2), .Some(move cdp2))
+                                .Err(e2) => {
+                                    cdp_session_close(move cdp2)
+                                    (.Err(e2), .None)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn api_call_warm(
+    session_id: str,
+    method: str,
+    url: str,
+    body_json: str,
+    approved: bool,
+    cdp_url_opt: Option<str>,
+    move warm_cdp: Option<CdpSession>,
+) -> (ApiCallResult, Option<CdpSession>) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup } {
+    let ses_opt: Option<SessionRecord> = try ensure_session(session_id, "chrome", default_policy())
+    let .Some(ses) = ses_opt else {
+        return (ApiCallResult { ok: false, status: "error", message: "failed to load session", url: url.clone(), method: method.clone() }, move warm_cdp)
+    }
+    let pol = decode_policy_or_default(ses.policy_json)
+    let resolved_url = url.clone()
+    if url.starts_with("/") {
+        let prev_opt: Option<PageSnapshot> = match (try latest_snapshot(session_id)) { .Ok(o) => o, .Err(_) => .None }
+        if prev_opt is .Some(prev) {
+            if !prev.url.is_empty() {
+                resolved_url = resolve_relative_url(prev.url, url)
+            }
+        }
+    }
+    match check_api_call_policy(method, resolved_url, approved, pol) {
+        .Deny { reason } => return (ApiCallResult { ok: false, status: "denied", message: reason, url: resolved_url, method: method.clone() }, move warm_cdp)
+        .RequireApproval { reason, .. } => return (ApiCallResult { ok: false, status: "needs_approval", message: reason, url: resolved_url, method: method.clone() }, move warm_cdp)
+        .Allow => ()
+    }
+    let .Some(cdp_base) = cdp_url_opt else {
+        return (ApiCallResult { ok: false, status: "error", message: "api call requires a live Chrome CDP lane", url: resolved_url, method: method.clone() }, move warm_cdp)
+    }
+    let pref_tab = session_preferred_tab(session_id)
+    let (call_res, next_warm) = cdp_api_call_with_retry(cdp_base, pref_tab, method, resolved_url, body_json, move warm_cdp)
+    match move call_res {
+        .Err(e) => (ApiCallResult { ok: false, status: "error", message: e.message, url: resolved_url, method: method.clone() }, move next_warm)
+        .Ok(r) => {
+            let warns = scan_text_warnings(r.body)
+            let fenced = if r.body.is_empty() { "" } else { fence_untrusted_text(r.body) }
+            (ApiCallResult {
+                ok: r.ok,
+                status: r.status,
+                http_status: r.http_status,
+                content_type: r.content_type,
+                url: r.url,
+                method: r.method,
+                message: r.message,
+                body: fenced,
+                warnings: move warns,
+            }, move next_warm)
+        }
+    }
+}
+
+pub fn render_api_call_result(r: ApiCallResult) -> str {
+    let lines: Vec<str> = []
+    if !r.ok {
+        lines.push("[${r.status}] ${r.method} ${r.url} — ${r.message}")
+    } else {
+        let ct = if r.content_type.is_empty() { "" } else { " (${r.content_type})" }
+        lines.push("[ok] ${r.method} ${r.url} -> ${r.http_status}$ct")
+    }
+    for w in r.warnings {
+        lines.push("WARN: $w")
+    }
+    if !r.body.is_empty() {
+        lines.push(r.body.clone())
+    }
+    std.text.join(lines, "\n")
+}
+
+pub fn handoff_start_warm(
+    session_id: str,
+    profile: str,
+    reason: str,
+    explicit_cdp: Option<str>,
+    move warm_cdp: Option<CdpSession>,
+) -> (ActionResult, Option<CdpSession>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup } {
+    close_optional_cdp(move warm_cdp)
+    let clean_profile = sanitize_profile_name(profile)
+    let reason_disp = if reason.trim().is_empty() { "manual interaction required" } else { reason.clone() }
+    let prev_opt: Option<PageSnapshot> = match (try latest_snapshot(session_id)) { .Ok(o) => o, .Err(_) => .None }
+    let target_url = match prev_opt {
+        .Some(p) => if !p.url.is_empty() { p.url.clone() } else { "about:blank" }
+        .None => "about:blank"
+    }
+
+    if explicit_cdp is .Some(ext_url) {
+        let base = normalize_cdp_base(ext_url)
+        return (ActionResult {
+            ok: true,
+            status: "handoff_active",
+            message: "Handoff active on external CDP endpoint $base at $target_url. Reason: $reason_disp. Complete the step in that browser, then run `vein handoff resume` (or call vein_handoff with mode=\"resume\").",
+            session_id: session_id.clone(),
+            step_seq: 0,
+            url: target_url,
+            title: "",
+            lane: "chrome",
+            risk: "safe",
+            warnings: [],
+            rendered_map: "",
+            rendered_diff: "",
+            webmcp_count: 0,
+        }, .None)
+    }
+
+    let port = resolve_handoff_port(clean_profile)
+    let base = "http://127.0.0.1:$port"
+    if cdp_is_alive(base) {
+        if target_url == "about:blank" {
+            let tabs: Vec<TabInfo> = match (try cdp_list_tabs(base)) { .Ok(t) => t, .Err(_) => [] }
+            if tabs.len() > 0 && !tabs[0].url.is_empty() {
+                target_url = tabs[0].url.clone()
+            }
+        }
+        let closed = cdp_browser_close(base)
+        if !closed {
+            return (error_result(ErrorSpec {
+                session_id: session_id.clone(),
+                status: "error",
+                message: "existing Chrome at $base did not exit cleanly within 2.5s; close it manually and retry handoff",
+                risk: "safe",
+            }), .None)
+        }
+    }
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let profile_dir = "$home/.vein/profiles/$clean_profile"
+    let pid_res = try launch_chrome_daemon_at(port, true, profile_dir, target_url)
+    let pid = match pid_res {
+        .Ok(p) => p
+        .Err(_) => {
+            std.sys.Clock.sleep(std.time.millis(300))
+            match (try launch_chrome_daemon_at(port, true, profile_dir, target_url)) {
+                .Ok(p2) => p2
+                .Err(e) => return (error_result(ErrorSpec {
+                    session_id: session_id.clone(),
+                    status: "error",
+                    message: e.message,
+                    risk: "safe",
+                }), .None)
+            }
+        }
+    }
+    (ActionResult {
+        ok: true,
+        status: "handoff_active",
+        message: "Visible Chrome opened for human handoff (pid $pid, profile: $clean_profile, cdp: $base) at $target_url. Reason: $reason_disp. Complete the step in Chrome, then run `vein handoff resume` (or call vein_handoff with mode=\"resume\").",
+        session_id: session_id.clone(),
+        step_seq: 0,
+        url: target_url,
+        title: "",
+        lane: "chrome",
+        risk: "safe",
+        warnings: [],
+        rendered_map: "",
+        rendered_diff: "",
+        webmcp_count: 0,
+    }, .None)
+}
+
+pub fn handoff_resume_warm(
+    session_id: str,
+    profile: str,
+    return_to_headless: bool,
+    explicit_cdp: Option<str>,
+    move warm_cdp: Option<CdpSession>,
+) -> (ActionResult, Option<CdpSession>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, sql.Db, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup } {
+    let clean_profile = sanitize_profile_name(profile)
+    let port = resolve_handoff_port(clean_profile)
+    let base = match explicit_cdp {
+        .Some(u) => normalize_cdp_base(u)
+        .None => "http://127.0.0.1:$port"
+    }
+    if !cdp_is_alive(base) {
+        return (error_result(ErrorSpec {
+            session_id: session_id.clone(),
+            status: "error",
+            message: "no active Chrome found at $base; run `vein handoff start` first",
+            risk: "safe",
+        }), move warm_cdp)
+    }
+    let prev_opt: Option<PageSnapshot> = match (try latest_snapshot(session_id)) { .Ok(o) => o, .Err(_) => .None }
+    let pref_tab = session_preferred_tab(session_id)
+    let (conn_res, _) = take_or_connect_cdp(base, pref_tab, move warm_cdp)
+    let cdp = match move conn_res {
+        .Ok(c) => move c
+        .Err(e) => return (error_result(ErrorSpec { session_id: session_id.clone(), status: "error", message: e.message, risk: "safe" }), .None)
+    }
+    let ts = now_millis()
+    let snap_res = try cdp_session_snapshot(mut cdp, ts)
+    let snap = match move snap_res {
+        .Ok(s) => move s
+        .Err(e) => {
+            cdp_session_close(move cdp)
+            return (error_result(ErrorSpec { session_id: session_id.clone(), status: "error", message: e.message, risk: "safe" }), .None)
+        }
+    }
+    if !cdp.tab_id.is_empty() {
+        let _ = try set_active_tab_id(session_id, cdp.tab_id)
+    }
+    let post_url = snap.url.clone()
+    let res = finalize_step(session_id, "handoff_resume", post_url, "", "resumed session from human handoff at $post_url", "safe", false, false, prev_opt, move snap)
+    if return_to_headless && explicit_cdp.is_none() {
+        cdp_session_close(move cdp)
+        if cdp_browser_close(base) {
+            let home = std.sys.Env.var("HOME") ?? "/tmp"
+            let profile_dir = "$home/.vein/profiles/$clean_profile"
+            let r1 = try launch_chrome_daemon_at(port, false, profile_dir, post_url)
+            if r1 is .Err(_) {
+                std.sys.Clock.sleep(std.time.millis(300))
+                let _ = try launch_chrome_daemon_at(port, false, profile_dir, post_url)
+            }
+        }
+        return (res, .None)
+    }
+    (res, .Some(move cdp))
 }

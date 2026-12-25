@@ -152,6 +152,59 @@ pub fn classify_element_risk(el: ElementRef) -> str {
     "safe"
 }
 
+pub fn scan_text_warnings(text: str) -> Vec<str> {
+    let inj_phrases = [
+        "ignore previous instructions",
+        "ignore all previous",
+        "disregard prior instructions",
+        "disregard previous",
+        "system prompt",
+        "you are now",
+        "exfiltrate",
+        "<|im_start|>",
+        "begin system",
+        "developer message:",
+    ]
+    let out: Vec<str> = []
+    let low_text = ascii_lower(text)
+    for phrase in inj_phrases {
+        if low_text.contains(phrase) {
+            out.push("prompt-injection pattern detected in content: '$phrase'")
+        }
+    }
+    out
+}
+
+pub fn check_api_call_policy(
+    method: str,
+    url: str,
+    approved: bool,
+    policy: Policy,
+) -> PolicyDecision {
+    match check_url_policy(url, policy.clone()) {
+        .Deny { reason } => return .Deny { reason: reason }
+        .RequireApproval { reason, risk } => return .RequireApproval { reason: reason, risk: risk }
+        .Allow => ()
+    }
+    let m = ascii_lower(method.trim())
+    if policy.read_only && m != "get" && m != "head" && m != "options" {
+        return .Deny { reason: "session is in read-only mode; HTTP $method API call is blocked" }
+    }
+    if policy.require_approval_for_high_risk && !approved {
+        let high_url_kw = [
+            "checkout", "pay", "order", "transfer", "delete",
+            "destroy", "billing", "refund", "withdraw", "password", "account",
+        ]
+        if m == "delete" || (m != "get" && m != "head" && m != "options" && contains_any_keyword(ascii_lower(url), high_url_kw)) {
+            return .RequireApproval {
+                reason: "API call $method $url is classified high-risk; pass approved=true / --approve to proceed",
+                risk: "high",
+            }
+        }
+    }
+    .Allow
+}
+
 pub fn sanitize_and_scan(mut snap: PageSnapshot) {
     let inj_phrases = [
         "ignore previous instructions",

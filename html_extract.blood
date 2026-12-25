@@ -840,6 +840,7 @@ pub fn extract_snapshot(url: str, html: str, lane: str, now_ms: i64) -> PageSnap
         text_excerpt: text_excerpt,
         elements: move elements,
         webmcp_tools: move webmcp_tools,
+        discovered_apis: [],
         warnings: move warnings,
         needs_js_hint: needs_js,
         captured_at_ms: now_ms,
@@ -865,6 +866,21 @@ pub fn render_snapshot_map(snap: PageSnapshot, include_text: bool) -> str {
             let tag = if t.consequential { " [consequential]" } else if t.read_only { " [read-only]" } else { "" }
             let desc = if t.description.is_empty() { "" } else { " — ${t.description}" }
             lines.push("  - ${t.name}$tag$desc")
+        }
+    }
+    if snap.discovered_apis.len() > 0 {
+        lines.push("DISCOVERED APIs (${snap.discovered_apis.len()}):")
+        for api in snap.discovered_apis {
+            let req_part = if api.request_keys.len() > 0 {
+                " [req: ${std.text.join(api.request_keys.clone(), ", ")}]"
+            } else {
+                ""
+            }
+            let st_part = if api.status > 0 { " -> ${api.status}" } else { "" }
+            let fmt_part = if api.is_json { " json" } else { "" }
+            let shape_part = if !api.response_shape.is_empty() { " (${api.response_shape})" } else { "" }
+            let cnt_part = if api.count > 1 { " x${api.count}" } else { "" }
+            lines.push("  - ${api.method} ${api.url}$req_part$st_part$fmt_part$shape_part$cnt_part")
         }
     }
     lines.push("ELEMENTS (${snap.elements.len()}):")

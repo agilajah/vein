@@ -89,5 +89,57 @@ test "cdp snapshot decode assigns refs and runs safety scan" {
     assert snap.elements[0].ref_id == "@e1"
     assert snap.elements[0].risk == "high"
     assert snap.webmcp_tools.len() == 1
+    assert snap.discovered_apis.len() == 0
     assert snap.warnings.len() >= 1
+}
+
+test "cdp network hook, api call js, and discovered_apis decode work" {
+    let hook = cdp_network_hook_js()
+    assert hook.contains("__veinNet")
+    assert hook.contains("XMLHttpRequest")
+    assert hook.contains("window.fetch")
+
+    let call_js = cdp_api_call_js("POST", "https://app.example.com/api/orders", "{\"qty\":1}")
+    assert call_js.contains("credentials: 'include'")
+    assert call_js.contains("https://app.example.com/api/orders")
+
+    let payload = """
+    {
+      "url":"https://app.example.com",
+      "title":"Shop",
+      "text_excerpt":"Catalog",
+      "elements":[],
+      "webmcp_tools":[],
+      "discovered_apis":[
+        {"method":"GET","url":"https://app.example.com/api/catalog","status":200,"content_type":"application/json","request_keys":[],"response_shape":"object{items:array[2]}","is_json":true,"count":2,"duration_ms":14}
+      ],
+      "warnings":[]
+    }
+    """
+    let snap = decode_cdp_snapshot(payload, 600)?
+    assert snap.discovered_apis.len() == 1
+    assert snap.discovered_apis[0].method == "GET"
+    assert snap.discovered_apis[0].is_json
+    let map_txt = render_snapshot_map(snap, false)
+    assert map_txt.contains("DISCOVERED APIs (1):")
+    assert map_txt.contains("x2")
+}
+
+test "scoped cdp commands, sessionId extraction, and engine port helpers work" {
+    let plain = build_cdp_command_scoped(10, "", "Page.enable", "{}")
+    assert !plain.contains("sessionId")
+    let scoped = build_cdp_command_scoped(11, "SES-42", "Runtime.evaluate", "{\"expression\":\"1\"}")
+    assert scoped.contains("\"sessionId\":\"SES-42\"")
+
+    let sid = extract_session_id_json("{\"id\":2,\"result\":{\"sessionId\":\"ABC-123\"}}")?
+    assert sid == "ABC-123"
+
+    assert normalize_engine_name("lightpanda") == "lightpanda"
+    assert normalize_engine_name(" LP ") == "lightpanda"
+    assert normalize_engine_name("chrome") == "chrome"
+    assert normalize_engine_name("") == "chrome"
+
+    assert engine_default_port("chrome", "default") == 9222u16
+    assert engine_default_port("lightpanda", "default") == 9322u16
+    assert engine_default_port("lightpanda", "work") == profile_default_port("work") + 100u16
 }

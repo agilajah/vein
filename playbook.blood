@@ -1,0 +1,470 @@
+namespace vein
+
+pub fn substitute_template(input: str, vars: [(str, str)]) -> str {
+    let out = input.clone()
+    for (k, v) in vars {
+        if !k.is_empty() {
+            let needle = "{{$k}}"
+            if out.contains(needle) {
+                out = out.replace(needle, v)
+            }
+        }
+    }
+    out
+}
+
+pub fn extract_template_params(s: str, mut out: Vec<str>) {
+    let pos: u64 = 0
+    while pos < s.len() {
+        let open = s.find_from("{{", pos) ?? std.u64.MAX
+        if open == std.u64.MAX {
+            break
+        }
+        let close = s.find_from("}}", open + 2) ?? std.u64.MAX
+        if close == std.u64.MAX {
+            break
+        }
+        let name_v: view str = s[(open + 2)..close]
+        let name = name_v.to_owned().trim()
+        if !name.is_empty() && !out.contains(name) {
+            out.push(name)
+        }
+        pos = close + 2
+    }
+}
+
+pub fn parameterize_literal(input: str, params: [(str, str)]) -> str {
+    let out = input.clone()
+    for (k, lit) in params {
+        if !k.is_empty() && !lit.is_empty() && out.contains(lit) {
+            out = out.replace(lit, "{{$k}}")
+        }
+    }
+    out
+}
+
+priv fn find_el_by_ref_opt(snap_opt: Option<PageSnapshot>, ref_id: str) -> Option<ElementRef> {
+    let .Some(snap) = snap_opt else { return .None }
+    for el in snap.elements {
+        if el.ref_id == ref_id {
+            return .Some(el.clone())
+        }
+    }
+    .None
+}
+
+pub fn compile_steps_to_playbook(
+    session_id: str,
+    name: str,
+    steps: [StepRecord],
+    param_bindings: [(str, str)],
+    now_ms: i64,
+) -> Playbook {
+    let pb_steps: Vec<PlaybookStep> = []
+    let prev_snap: Option<PageSnapshot> = .None
+    let lane = "auto"
+
+    for st in steps {
+        let cur_snap: Option<PageSnapshot> = try std.json.decode<PageSnapshot>(st.snapshot_json)
+        if st.lane == "chrome" {
+            lane = "chrome"
+        }
+        let act = ascii_lower(st.action_kind)
+        if act == "open" {
+            pb_steps.push(PlaybookStep {
+                action: "open",
+                url: parameterize_literal(st.target, param_bindings),
+                selector: "",
+                fallback_role: "",
+                fallback_name: "",
+                value: "",
+                approved: false,
+            })
+        } else if act == "click" || act == "type" || act == "select" || act == "press" {
+            if st.target.is_empty() {
+                pb_steps.push(PlaybookStep {
+                    action: act,
+                    url: "",
+                    selector: "",
+                    fallback_role: "",
+                    fallback_name: "",
+                    value: parameterize_literal(st.value, param_bindings),
+                    approved: st.approved == 1,
+                })
+            } else {
+                match find_el_by_ref_opt(prev_snap.clone(), st.target) {
+                    .Some(el) => {
+                        pb_steps.push(PlaybookStep {
+                            action: act,
+                            url: "",
+                            selector: el.selector,
+                            fallback_role: el.role,
+                            fallback_name: el.name,
+                            value: parameterize_literal(st.value, param_bindings),
+                            approved: st.approved == 1,
+                        })
+                    }
+                    .None => {
+                        pb_steps.push(PlaybookStep {
+                            action: act,
+                            url: "",
+                            selector: st.target.clone(),
+                            fallback_role: "",
+                            fallback_name: "",
+                            value: parameterize_literal(st.value, param_bindings),
+                            approved: st.approved == 1,
+                        })
+                    }
+                }
+            }
+        } else if act == "scroll" {
+            pb_steps.push(PlaybookStep {
+                action: "scroll",
+                url: "",
+                selector: st.target.clone(),
+                fallback_role: "",
+                fallback_name: "",
+                value: st.value.clone(),
+                approved: false,
+            })
+        } else if act == "wait" {
+            pb_steps.push(PlaybookStep {
+                action: "wait",
+                url: "",
+                selector: parameterize_literal(st.target, param_bindings),
+                fallback_role: "",
+                fallback_name: "",
+                value: "",
+                approved: false,
+            })
+        } else if act == "webmcp" {
+            pb_steps.push(PlaybookStep {
+                action: "webmcp",
+                url: "",
+                selector: st.target.clone(),
+                fallback_role: "",
+                fallback_name: "",
+                value: parameterize_literal(st.value, param_bindings),
+                approved: st.approved == 1,
+            })
+        } else if act == "tab_new" {
+            pb_steps.push(PlaybookStep {
+                action: "tab_new",
+                url: parameterize_literal(st.value, param_bindings),
+                selector: "",
+                fallback_role: "",
+                fallback_name: "",
+                value: "",
+                approved: false,
+            })
+        }
+        prev_snap = cur_snap
+    }
+
+    let params: Vec<str> = []
+    for (k, _) in param_bindings {
+        if !k.is_empty() && !params.contains(k) {
+            params.push(k.clone())
+        }
+    }
+    for ps in pb_steps {
+        extract_template_params(ps.url, mut params)
+        extract_template_params(ps.selector, mut params)
+        extract_template_params(ps.value, mut params)
+    }
+
+    let pb_name = if name.trim().is_empty() { "playbook-$session_id" } else { name.clone() }
+    Playbook {
+        version: 1u64,
+        name: pb_name,
+        source_session: session_id.clone(),
+        lane: lane,
+        created_at_ms: now_ms,
+        params: move params,
+        steps: move pb_steps,
+    }
+}
+
+pub fn resolve_playbook_element(snap: PageSnapshot, step: PlaybookStep) -> Option<ElementRef> {
+    let has_stable_sel = !step.selector.is_empty()
+        && !step.selector.contains("data-vein-idx")
+        && !step.selector.contains(":nth-of-type")
+    if has_stable_sel {
+        for el in snap.elements {
+            if el.selector == step.selector {
+                return .Some(el.clone())
+            }
+        }
+    }
+    if !step.fallback_role.is_empty() && !step.fallback_name.is_empty() {
+        for el in snap.elements {
+            if el.role == step.fallback_role && el.name == step.fallback_name {
+                return .Some(el.clone())
+            }
+        }
+        let name_low = ascii_lower(step.fallback_name)
+        for el in snap.elements {
+            if el.role == step.fallback_role && ascii_lower(el.name) == name_low {
+                return .Some(el.clone())
+            }
+        }
+    }
+    if !step.selector.is_empty() {
+        for el in snap.elements {
+            if el.selector == step.selector {
+                return .Some(el.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn step_needs_chrome(act: str) -> bool {
+    act == "type" || act == "select" || act == "scroll" || act == "press" || act == "wait" || act == "webmcp" || act == "tab_new"
+}
+
+priv fn cdp_base_for_step(
+    act: str,
+    pb_lane: str,
+    cdp_opts: OpenCdpOpts,
+    warm_base: Option<str>,
+) -> Result<Option<str>, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    if warm_base is .Some(wb) {
+        return .Ok(.Some(wb.clone()))
+    }
+    if cdp_opts.cdp_url is .Some(u) {
+        return .Ok(.Some(u.clone()))
+    }
+    if !cdp_opts.auto_start {
+        return .Ok(.None)
+    }
+    if pb_lane == "chrome" || step_needs_chrome(act) {
+        match (try resolve_or_autostart_cdp_engine(.None, cdp_opts.engine, cdp_opts.profile, cdp_opts.headed)) {
+            .Ok(u) => return .Ok(.Some(u))
+            .Err(e) => return .Err(e.message)
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn capture_final_snapshot_info(session_id: str) -> (str, str, str) needs { sql.Db } {
+    let snap_opt: Option<PageSnapshot> = match (try latest_snapshot(session_id)) { .Ok(o) => o, .Err(_) => .None }
+    match snap_opt {
+        .Some(s) => (s.url.clone(), s.title.clone(), render_snapshot_map(s, false))
+        .None => ("", "", "")
+    }
+}
+
+priv fn peek_warm_base(move opt: Option<CdpSession>) -> (Option<str>, Option<CdpSession>) {
+    match move opt {
+        .Some(s) => {
+            let b = s.base_url.clone()
+            (.Some(b), .Some(move s))
+        }
+        .None => (.None, .None)
+    }
+}
+
+pub fn run_playbook_warm(
+    session_id: str,
+    pb: Playbook,
+    vars: [(str, str)],
+    cdp_opts: OpenCdpOpts,
+    allow_private_override: bool,
+    approved: bool,
+    move warm_cdp: Option<CdpSession>,
+) -> (PlaybookRunResult, Option<CdpSession>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, sql.Db, http.Client, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup } {
+    let start_ms = now_millis()
+    let total = pb.steps.len()
+    let completed: u64 = 0
+    let logs: Vec<str> = []
+    let cur_warm: Option<CdpSession> = move warm_cdp
+
+    for idx in 0..total {
+        let raw_step = pb.steps[idx].clone()
+        let act = ascii_lower(raw_step.action)
+        let sub_url = substitute_template(raw_step.url, vars)
+        let sub_sel = substitute_template(raw_step.selector, vars)
+        let sub_val = substitute_template(raw_step.value, vars)
+        let step_num = idx + 1
+        let (warm_base, back_warm) = peek_warm_base(move cur_warm)
+        cur_warm = move back_warm
+
+        let eff_cdp = match cdp_base_for_step(act, pb.lane, cdp_opts, warm_base) {
+            .Ok(c) => c
+            .Err(msg) => {
+                let (fu, ft, fm) = capture_final_snapshot_info(session_id)
+                let elapsed = now_millis() - start_ms
+                return (PlaybookRunResult {
+                    ok: false,
+                    status: "error",
+                    playbook_name: pb.name.clone(),
+                    steps_total: total,
+                    steps_completed: completed,
+                    failed_step: step_num,
+                    elapsed_ms: elapsed,
+                    message: "step #$step_num ($act) failed: $msg",
+                    final_url: fu,
+                    final_title: ft,
+                    final_map: fm,
+                    step_logs: move logs,
+                }, move cur_warm)
+            }
+        }
+
+        let step_res: ActionResult = if act == "open" {
+            let open_opts = OpenCdpOpts {
+                cdp_url: eff_cdp,
+                auto_start: cdp_opts.auto_start,
+                profile: cdp_opts.profile.clone(),
+                headed: cdp_opts.headed,
+                engine: cdp_opts.engine.clone(),
+            }
+            let (r, nw) = open_url_warm(session_id, sub_url, pb.lane, open_opts, allow_private_override, false, move cur_warm)
+            cur_warm = move nw
+            r
+        } else if act == "tab_new" {
+            let (r, nw) = tab_new_warm(session_id, sub_url, eff_cdp, move cur_warm)
+            cur_warm = move nw
+            r
+        } else if act == "wait" {
+            let (r, nw) = wait_for_warm(session_id, sub_sel, 5_000u64, eff_cdp, move cur_warm)
+            cur_warm = move nw
+            r
+        } else if act == "scroll" || act == "webmcp" {
+            let (r, nw) = perform_action_warm(session_id, act, sub_sel, sub_val, approved, eff_cdp, move cur_warm)
+            cur_warm = move nw
+            r
+        } else if act == "click" || act == "type" || act == "select" || act == "press" {
+            let needs_target = !sub_sel.is_empty() || !raw_step.fallback_role.is_empty() || !raw_step.fallback_name.is_empty()
+            if needs_target {
+                let snap_opt: Option<PageSnapshot> = match (try latest_snapshot(session_id)) { .Ok(o) => o, .Err(_) => .None }
+                let .Some(cur_snap) = snap_opt else {
+                    let elapsed = now_millis() - start_ms
+                    return (PlaybookRunResult {
+                        ok: false,
+                        status: "needs_ai_fallback",
+                        playbook_name: pb.name.clone(),
+                        steps_total: total,
+                        steps_completed: completed,
+                        failed_step: step_num,
+                        elapsed_ms: elapsed,
+                        message: "step #$step_num ($act) has no active page snapshot; hand back to AI agent",
+                        final_url: "",
+                        final_title: "",
+                        final_map: "",
+                        step_logs: move logs,
+                    }, move cur_warm)
+                }
+                let match_step = PlaybookStep {
+                    action: act.clone(),
+                    url: sub_url,
+                    selector: sub_sel.clone(),
+                    fallback_role: raw_step.fallback_role.clone(),
+                    fallback_name: raw_step.fallback_name.clone(),
+                    value: sub_val.clone(),
+                    approved: raw_step.approved,
+                }
+                match resolve_playbook_element(cur_snap.clone(), match_step) {
+                    .None => {
+                        let elapsed = now_millis() - start_ms
+                        return (PlaybookRunResult {
+                            ok: false,
+                            status: "needs_ai_fallback",
+                            playbook_name: pb.name.clone(),
+                            steps_total: total,
+                            steps_completed: completed,
+                            failed_step: step_num,
+                            elapsed_ms: elapsed,
+                            message: "step #$step_num ($act) target not found (selector='$sub_sel', role='${raw_step.fallback_role}', name='${raw_step.fallback_name}'); hand back to AI agent with current map",
+                            final_url: cur_snap.url.clone(),
+                            final_title: cur_snap.title.clone(),
+                            final_map: render_snapshot_map(cur_snap, false),
+                            step_logs: move logs,
+                        }, move cur_warm)
+                    }
+                    .Some(el) => {
+                        let (r, nw) = perform_action_warm(session_id, act, el.ref_id, sub_val, approved, eff_cdp, move cur_warm)
+                        cur_warm = move nw
+                        r
+                    }
+                }
+            } else {
+                let (r, nw) = perform_action_warm(session_id, act, "", sub_val, approved, eff_cdp, move cur_warm)
+                cur_warm = move nw
+                r
+            }
+        } else {
+            let (fu, ft, fm) = capture_final_snapshot_info(session_id)
+            let elapsed = now_millis() - start_ms
+            return (PlaybookRunResult {
+                ok: false,
+                status: "error",
+                playbook_name: pb.name.clone(),
+                steps_total: total,
+                steps_completed: completed,
+                failed_step: step_num,
+                elapsed_ms: elapsed,
+                message: "unsupported playbook action '$act' at step #$step_num",
+                final_url: fu,
+                final_title: ft,
+                final_map: fm,
+                step_logs: move logs,
+            }, move cur_warm)
+        }
+
+        if !step_res.ok {
+            let (fu, ft, fm) = capture_final_snapshot_info(session_id)
+            let elapsed = now_millis() - start_ms
+            return (PlaybookRunResult {
+                ok: false,
+                status: step_res.status.clone(),
+                playbook_name: pb.name.clone(),
+                steps_total: total,
+                steps_completed: completed,
+                failed_step: step_num,
+                elapsed_ms: elapsed,
+                message: "step #$step_num ($act) failed: ${step_res.message}",
+                final_url: fu,
+                final_title: ft,
+                final_map: fm,
+                step_logs: move logs,
+            }, move cur_warm)
+        }
+        completed += 1
+        logs.push("#$step_num $act -> ok (${step_res.url})")
+    }
+
+    let (fu, ft, fm) = capture_final_snapshot_info(session_id)
+    let elapsed = now_millis() - start_ms
+    (PlaybookRunResult {
+        ok: true,
+        status: "ok",
+        playbook_name: pb.name.clone(),
+        steps_total: total,
+        steps_completed: completed,
+        failed_step: 0u64,
+        elapsed_ms: elapsed,
+        message: "completed $completed/$total step(s) in ${elapsed}ms (0 LLM calls)",
+        final_url: fu,
+        final_title: ft,
+        final_map: fm,
+        step_logs: move logs,
+    }, move cur_warm)
+}
+
+pub fn render_playbook_run_result(r: PlaybookRunResult) -> str {
+    let lines: Vec<str> = []
+    if r.ok {
+        lines.push("[ok] playbook \"${r.playbook_name}\" completed ${r.steps_completed}/${r.steps_total} steps in ${r.elapsed_ms}ms (0 LLM calls) -> ${r.final_url}")
+    } else {
+        lines.push("[${r.status}] playbook \"${r.playbook_name}\" stopped at step #${r.failed_step}/${r.steps_total}: ${r.message}")
+    }
+    for l in r.step_logs {
+        lines.push("  $l")
+    }
+    if !r.final_map.is_empty() {
+        lines.push(r.final_map.clone())
+    }
+    std.text.join(lines, "\n")
+}

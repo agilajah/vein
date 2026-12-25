@@ -87,3 +87,55 @@ test "engine blocks unsafe urls, pauses on high risk, and records diffs on fast-
         assert steps.len() == 2
     }
 }
+
+test "api_call_warm resolves relative url and enforces policy gates" {
+    let html = "<html><head><title>App</title></head><body><a href=\"/\">Home</a></body></html>"
+    let h1 = http.ClientHeaders.new()
+    h1.append("content-type", "text/html")?
+    let cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Url { url: "https://app.example.com/" },
+                reply: .Ok { status: 200u16, headers: move h1, body: std.bytes.of_str(html) },
+            },
+        ],
+    }
+
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Dns.Live,
+        http.DnsLookup,
+        sql.sqlite.Memory,
+        http.Client.Stub(move cfg),
+    } {
+        init_schema()?
+        let r = open_url("a1", "https://app.example.com/", "fast", .None, false, false)
+        assert r.ok
+
+        let (del_res, w1) = api_call_warm("a1", "DELETE", "/api/items/1", "", false, .None, .None)
+        close_optional_cdp(move w1)
+        assert !del_res.ok
+        assert del_res.status == "needs_approval"
+        assert del_res.url == "https://app.example.com/api/items/1"
+
+        let (ssrf_res, w2) = api_call_warm("a1", "GET", "http://169.254.169.254/latest/meta-data/", "", false, .None, .None)
+        close_optional_cdp(move w2)
+        assert !ssrf_res.ok
+        assert ssrf_res.status == "denied"
+
+        let ro_pol = Policy { read_only: true, require_approval_for_high_risk: true, block_private_ips: true, allowed_domains: [], blocked_domains: [] }
+        update_session_policy("a1", ro_pol)?
+        let (ro_res, w3) = api_call_warm("a1", "POST", "/api/notes", "{\"x\":1}", true, .None, .None)
+        close_optional_cdp(move w3)
+        assert !ro_res.ok
+        assert ro_res.status == "denied"
+    }
+}

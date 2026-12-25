@@ -25,6 +25,70 @@ pub struct WebMcpTool {
 }
 
 @derive(std.Json, Eq, Show)
+pub struct ApiEndpoint {
+    pub method: str = "GET"
+    pub url: str = ""
+    pub status: u64 = 0u64
+    pub content_type: str = ""
+    pub request_keys: Vec<str> = []
+    pub response_shape: str = ""
+    pub is_json: bool = false
+    pub count: u64 = 1u64
+    pub duration_ms: u64 = 0u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ApiCallResult {
+    pub ok: bool = false
+    pub status: str = "ok"
+    pub http_status: u64 = 0u64
+    pub content_type: str = ""
+    pub url: str = ""
+    pub method: str = "GET"
+    pub message: str = ""
+    pub body: str = ""
+    pub warnings: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PlaybookStep {
+    pub action: str = ""
+    pub url: str = ""
+    pub selector: str = ""
+    pub fallback_role: str = ""
+    pub fallback_name: str = ""
+    pub value: str = ""
+    pub approved: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Playbook {
+    pub version: u64 = 1u64
+    pub name: str = ""
+    pub source_session: str = ""
+    pub lane: str = "auto"
+    pub created_at_ms: i64 = 0
+    pub params: Vec<str> = []
+    pub steps: Vec<PlaybookStep> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PlaybookRunResult {
+    pub ok: bool = false
+    pub status: str = "ok"
+    pub playbook_name: str = ""
+    pub steps_total: u64 = 0u64
+    pub steps_completed: u64 = 0u64
+    pub failed_step: u64 = 0u64
+    pub elapsed_ms: i64 = 0
+    pub message: str = ""
+    pub final_url: str = ""
+    pub final_title: str = ""
+    pub final_map: str = ""
+    pub step_logs: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
 pub struct PageSnapshot {
     pub url: str = ""
     pub title: str = ""
@@ -32,6 +96,7 @@ pub struct PageSnapshot {
     pub text_excerpt: str = ""
     pub elements: Vec<ElementRef> = []
     pub webmcp_tools: Vec<WebMcpTool> = []
+    pub discovered_apis: Vec<ApiEndpoint> = []
     pub warnings: Vec<str> = []
     pub needs_js_hint: bool = false
     pub captured_at_ms: i64 = 0
@@ -105,6 +170,7 @@ pub fn empty_snapshot(move url: str, move lane: str, now_ms: i64) -> PageSnapsho
         text_excerpt: "",
         elements: [],
         webmcp_tools: [],
+        discovered_apis: [],
         warnings: [],
         needs_js_hint: false,
         captured_at_ms: now_ms,

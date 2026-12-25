@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+          - os: macos-15
+            target: macos-arm64
+    env:
+      BLOOD_VERSION: "0.0.19"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$HOME/.local/blood"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          archive="blood-${BLOOD_VERSION}-${{ matrix.target }}.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          curl -fsSL "$base/$archive" -o "$tmp/$archive"
+          curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
+          (
+            cd "$tmp"
+            grep "  $archive\$" SHA256SUMS.txt > archive.sha256
+            if command -v sha256sum >/dev/null; then
+              sha256sum -c archive.sha256
+            else
+              shasum -a 256 -c archive.sha256
+            fi
+          )
+          mkdir -p "$dir"
+          tar -xzf "$tmp/$archive" -C "$dir"
+          echo "$dir" >> "$GITHUB_PATH"
+          "$dir/blood" --version
+
+      - name: Test, check, lint, and build release
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood test
+          blood check
+          if blood lint vein 2>&1 | grep -E "warning lint"; then
+            echo "Found vein lint warnings" >&2
+            exit 1
+          fi
+          blood build vein.main --release -o ./vein
+          ./vein --version

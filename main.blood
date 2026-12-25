@@ -3,6 +3,7 @@ namespace vein
 priv struct CliOpts {
     session: str = "default"
     profile: str = ""
+    engine: str = ""
     lane: str = "auto"
     cdp: Option<str> = .None
     db_path: str = ""
@@ -19,6 +20,12 @@ priv struct CliOpts {
     timeout_ms: u64 = 5_000u64
     scroll_px: u64 = 600u64
     port: u16 = 0u16
+    name_opt: str = ""
+    reason: str = ""
+    wait_enter: bool = false
+    return_headless: bool = false
+    params: Vec<str> = []
+    vars: Vec<str> = []
     positionals: Vec<str> = []
 }
 
@@ -44,6 +51,18 @@ priv fn resolve_profile(raw: str) -> str needs { std.sys.Env } {
     "default"
 }
 
+priv fn resolve_engine(raw: str) -> str needs { std.sys.Env } {
+    if !raw.is_empty() {
+        return normalize_engine_name(raw)
+    }
+    if std.sys.Env.var("VEIN_ENGINE") is .Some(e) {
+        if !e.is_empty() {
+            return normalize_engine_name(e)
+        }
+    }
+    "chrome"
+}
+
 priv fn parse_cli_opts(args: [str], start: u64) -> CliOpts {
     let opts = CliOpts {}
     let i = start
@@ -54,6 +73,9 @@ priv fn parse_cli_opts(args: [str], start: u64) -> CliOpts {
             i += 2
         } else if a == "--profile" && i + 1 < args.len() {
             opts.profile = args[i + 1].clone()
+            i += 2
+        } else if a == "--engine" && i + 1 < args.len() {
+            opts.engine = args[i + 1].clone()
             i += 2
         } else if a == "--lane" && i + 1 < args.len() {
             opts.lane = args[i + 1].clone()
@@ -96,6 +118,24 @@ priv fn parse_cli_opts(args: [str], start: u64) -> CliOpts {
         } else if a == "--block-domain" && i + 1 < args.len() {
             opts.blocked_domains.push(args[i + 1].clone())
             i += 2
+        } else if a == "--param" && i + 1 < args.len() {
+            opts.params.push(args[i + 1].clone())
+            i += 2
+        } else if a == "--var" && i + 1 < args.len() {
+            opts.vars.push(args[i + 1].clone())
+            i += 2
+        } else if a == "--name" && i + 1 < args.len() {
+            opts.name_opt = args[i + 1].clone()
+            i += 2
+        } else if a == "--reason" && i + 1 < args.len() {
+            opts.reason = args[i + 1].clone()
+            i += 2
+        } else if a == "--wait" {
+            opts.wait_enter = true
+            i += 1
+        } else if a == "--headless" {
+            opts.return_headless = true
+            i += 1
         } else if a == "--headed" {
             opts.headed = true
             i += 1
@@ -149,11 +189,17 @@ priv fn print_help() needs { std.sys.Stdio } {
       vein tabs [--session ID] [--profile NAME] [--cdp URL] [--json] [--db PATH]
       vein tab new [url] | switch <tab_id> | close <tab_id> [--session ID] [--profile NAME] [--cdp URL] [--json] [--db PATH]
       vein webmcp [call <tool> <json_args>] [--session ID] [--profile NAME] [--approve] [--cdp URL] [--db PATH]
+      vein apis [--session ID] [--json] [--db PATH]
+      vein api call <METHOD> <URL> [BODY_JSON] [--session ID] [--profile NAME] [--approve] [--cdp URL] [--json] [--db PATH]
+      vein compile [OUT_PATH] [--session ID] [--name NAME] [--param key=literal] [--db PATH]
+      vein run <PLAYBOOK_PATH> [--session ID] [--profile NAME] [--var key=val] [--allow-private] [--approve] [--cdp URL] [--json] [--db PATH]
+      vein handoff [start|resume] [--reason TEXT] [--wait] [--headless] [--session ID] [--profile NAME] [--cdp URL] [--json] [--db PATH]
       vein policy [--session ID] [--read-only] [--allow-domain D] [--block-domain D] [--allow-private] [--db PATH]
       vein replay [--session ID] [--step N] [--db PATH]
       vein sessions [--db PATH]
       vein chrome start [--profile NAME] [--port N] [--headed]
-      vein mcp [--profile NAME] [--cdp URL] [--headed]
+      vein engine start [--engine chrome|lightpanda] [--profile NAME] [--port N] [--headed]
+      vein mcp [--engine chrome|lightpanda] [--profile NAME] [--cdp URL] [--headed]
       vein help | --version
     """)
 }
@@ -172,7 +218,42 @@ pub fn main() -> u8 {
         let cmd = args[0]
         let opts = parse_cli_opts(args.view_of(), 1)
         let profile = resolve_profile(opts.profile)
+        let engine = resolve_engine(opts.engine)
         let db_path = if opts.db_path.is_empty() { default_db_path() } else { opts.db_path.clone() }
+
+        if cmd == "engine" {
+            if opts.positionals.len() == 0 || opts.positionals[0] != "start" {
+                std.sys.Stdio.eprintln("usage: vein engine start [--engine chrome|lightpanda] [--profile NAME] [--port N] [--headed]")
+                return 2u8
+            }
+            let port = if opts.port > 0u16 { opts.port } else { engine_default_port(engine, profile) }
+            provide { http.DnsLookup } {
+                if engine == "lightpanda" {
+                    match (try launch_lightpanda_daemon(port)) {
+                        .Ok(pid) => {
+                            println_out("Lightpanda CDP ready at http://127.0.0.1:$port (pid $pid)")
+                            return 0u8
+                        }
+                        .Err(e) => {
+                            std.sys.Stdio.eprintln("vein: ${e.message}")
+                            return 1u8
+                        }
+                    }
+                }
+                let home = std.sys.Env.var("HOME") ?? "/tmp"
+                let profile_dir = "$home/.vein/profiles/$profile"
+                match (try launch_chrome_daemon(port, opts.headed, profile_dir)) {
+                    .Ok(pid) => {
+                        println_out("Chrome CDP ready at http://127.0.0.1:$port (pid $pid, profile $profile)")
+                        return 0u8
+                    }
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("vein: ${e.message}")
+                        return 1u8
+                    }
+                }
+            }
+        }
 
         if cmd == "chrome" {
             if opts.positionals.len() == 0 || opts.positionals[0] != "start" {
@@ -217,12 +298,13 @@ pub fn main() -> u8 {
                         auto_start: opts.cdp.is_none(),
                         profile: profile,
                         headed: opts.headed,
+                        engine: engine,
                     }
                     return run_mcp_stdio(mcp_opts)
                 }
                 if cmd == "screenshot" {
                     let out_path = if opts.positionals.len() > 0 { opts.positionals[0].clone() } else { "vein-screenshot.png" }
-                    let cdp_base = match (try resolve_or_autostart_cdp_profile(opts.cdp, profile, opts.headed)) {
+                    let cdp_base = match (try resolve_or_autostart_cdp_engine(opts.cdp, engine, profile, opts.headed)) {
                         .Ok(u) => u
                         .Err(e) => {
                             std.sys.Stdio.eprintln("vein: ${e.message}")
@@ -260,7 +342,7 @@ pub fn main() -> u8 {
                     }
                 }
                 if cmd == "tabs" {
-                    let cdp_base = match (try resolve_or_autostart_cdp_profile(opts.cdp, profile, opts.headed)) {
+                    let cdp_base = match (try resolve_or_autostart_cdp_engine(opts.cdp, engine, profile, opts.headed)) {
                         .Ok(u) => u
                         .Err(e) => {
                             std.sys.Stdio.eprintln("vein: ${e.message}")
@@ -297,7 +379,7 @@ pub fn main() -> u8 {
                         return 2u8
                     }
                     let sub = opts.positionals[0]
-                    let cdp_base = match (try resolve_or_autostart_cdp_profile(opts.cdp, profile, opts.headed)) {
+                    let cdp_base = match (try resolve_or_autostart_cdp_engine(opts.cdp, engine, profile, opts.headed)) {
                         .Ok(u) => u
                         .Err(e) => {
                             std.sys.Stdio.eprintln("vein: ${e.message}")
@@ -356,6 +438,7 @@ pub fn main() -> u8 {
                         auto_start: opts.cdp.is_none(),
                         profile: profile,
                         headed: opts.headed,
+                        engine: engine,
                     }
                     let (res, warm) = open_url_warm(opts.session, opts.positionals[0], opts.lane, open_opts, opts.allow_private, opts.include_text, .None)
                     close_optional_cdp(move warm)
@@ -411,7 +494,7 @@ pub fn main() -> u8 {
                             .None => false
                         }
                         if need_chrome {
-                            match (try resolve_or_autostart_cdp_profile(.None, profile, opts.headed)) {
+                            match (try resolve_or_autostart_cdp_engine(.None, engine, profile, opts.headed)) {
                                 .Ok(u) => .Some(u)
                                 .Err(_) => .None
                             }
@@ -435,7 +518,7 @@ pub fn main() -> u8 {
                         return 2u8
                     }
                     let eff_cdp: Option<str> = if opts.cdp.is_none() {
-                        match (try resolve_or_autostart_cdp_profile(.None, profile, opts.headed)) {
+                        match (try resolve_or_autostart_cdp_engine(.None, engine, profile, opts.headed)) {
                             .Ok(u) => .Some(u)
                             .Err(_) => .None
                         }
@@ -456,7 +539,7 @@ pub fn main() -> u8 {
                         return 2u8
                     }
                     let eff_cdp: Option<str> = if opts.cdp.is_none() {
-                        match (try resolve_or_autostart_cdp_profile(.None, profile, opts.headed)) {
+                        match (try resolve_or_autostart_cdp_engine(.None, engine, profile, opts.headed)) {
                             .Ok(u) => .Some(u)
                             .Err(_) => .None
                         }
@@ -473,7 +556,7 @@ pub fn main() -> u8 {
                 }
                 if cmd == "scroll" {
                     let dir = if opts.positionals.len() > 0 { opts.positionals[0].clone() } else { "down" }
-                    let eff_cdp: Option<str> = match (try resolve_or_autostart_cdp_profile(opts.cdp, profile, opts.headed)) {
+                    let eff_cdp: Option<str> = match (try resolve_or_autostart_cdp_engine(opts.cdp, engine, profile, opts.headed)) {
                         .Ok(u) => .Some(u)
                         .Err(e) => {
                             std.sys.Stdio.eprintln("vein: ${e.message}")
@@ -494,7 +577,7 @@ pub fn main() -> u8 {
                         return 2u8
                     }
                     let eff_cdp: Option<str> = if opts.cdp.is_none() {
-                        match (try resolve_or_autostart_cdp_profile(.None, profile, opts.headed)) {
+                        match (try resolve_or_autostart_cdp_engine(.None, engine, profile, opts.headed)) {
                             .Ok(u) => .Some(u)
                             .Err(_) => .None
                         }
@@ -511,7 +594,7 @@ pub fn main() -> u8 {
                         std.sys.Stdio.eprintln("usage: vein wait <selector-or-text> [--timeout MS] [--cdp URL]")
                         return 2u8
                     }
-                    let eff_cdp: Option<str> = match (try resolve_or_autostart_cdp_profile(opts.cdp, profile, opts.headed)) {
+                    let eff_cdp: Option<str> = match (try resolve_or_autostart_cdp_engine(opts.cdp, engine, profile, opts.headed)) {
                         .Ok(u) => .Some(u)
                         .Err(e) => {
                             std.sys.Stdio.eprintln("vein: ${e.message}")
@@ -530,7 +613,7 @@ pub fn main() -> u8 {
                 if cmd == "webmcp" {
                     if opts.positionals.len() >= 3 && opts.positionals[0] == "call" {
                         let eff_cdp: Option<str> = if opts.cdp.is_none() {
-                            match (try resolve_or_autostart_cdp_profile(.None, profile, opts.headed)) {
+                            match (try resolve_or_autostart_cdp_engine(.None, engine, profile, opts.headed)) {
                                 .Ok(u) => .Some(u)
                                 .Err(_) => .None
                             }
@@ -547,6 +630,160 @@ pub fn main() -> u8 {
                         return 1u8
                     }
                     println_out(std.json.encode<Vec<WebMcpTool>>(snap.webmcp_tools))
+                    return 0u8
+                }
+                if cmd == "apis" {
+                    let snap_opt = latest_snapshot(opts.session)?
+                    let .Some(snap) = snap_opt else {
+                        std.sys.Stdio.eprintln("no active page in session '${opts.session}'")
+                        return 1u8
+                    }
+                    if opts.json_out {
+                        println_out(std.json.encode<Vec<ApiEndpoint>>(snap.discovered_apis))
+                    } else if snap.discovered_apis.len() == 0 {
+                        println_out("No API calls discovered yet on ${snap.url}.")
+                    } else {
+                        println_out("DISCOVERED APIs (${snap.discovered_apis.len()}):")
+                        for api in snap.discovered_apis {
+                            let req_part = if api.request_keys.len() > 0 {
+                                " [req: ${std.text.join(api.request_keys.clone(), ", ")}]"
+                            } else {
+                                ""
+                            }
+                            let st_part = if api.status > 0 { " -> ${api.status}" } else { "" }
+                            let fmt_part = if api.is_json { " json" } else { "" }
+                            let shape_part = if !api.response_shape.is_empty() { " (${api.response_shape})" } else { "" }
+                            let cnt_part = if api.count > 1 { " x${api.count}" } else { "" }
+                            println_out("  - ${api.method} ${api.url}$req_part$st_part$fmt_part$shape_part$cnt_part")
+                        }
+                    }
+                    return 0u8
+                }
+                if cmd == "api" {
+                    if opts.positionals.len() < 3 || opts.positionals[0] != "call" {
+                        std.sys.Stdio.eprintln("usage: vein api call <METHOD> <URL> [BODY_JSON]")
+                        return 2u8
+                    }
+                    let method = opts.positionals[1].clone()
+                    let url = opts.positionals[2].clone()
+                    let body = if opts.positionals.len() >= 4 { opts.positionals[3].clone() } else { "" }
+                    let eff_cdp: Option<str> = match (try resolve_or_autostart_cdp_engine(opts.cdp, engine, profile, opts.headed)) {
+                        .Ok(u) => .Some(u)
+                        .Err(e) => {
+                            std.sys.Stdio.eprintln("vein: ${e.message}")
+                            return 1u8
+                        }
+                    }
+                    let (res, warm) = api_call_warm(opts.session, method, url, body, opts.approve, eff_cdp, .None)
+                    close_optional_cdp(move warm)
+                    if opts.json_out {
+                        println_out(std.json.encode<ApiCallResult>(res))
+                    } else {
+                        println_out(render_api_call_result(res))
+                    }
+                    return if res.ok { 0u8 } else { 1u8 }
+                }
+                if cmd == "compile" {
+                    let steps = list_steps(opts.session)?
+                    if steps.len() == 0 {
+                        std.sys.Stdio.eprintln("no steps recorded in session '${opts.session}'")
+                        return 1u8
+                    }
+                    let bindings = parse_kv_pairs(opts.params.view_of())
+                    let pb = compile_steps_to_playbook(opts.session, opts.name_opt, steps.view_of(), bindings.view_of(), now_millis())
+                    let pb_json = std.json.encode<Playbook>(pb)
+                    if opts.positionals.len() >= 1 {
+                        let out_path = opts.positionals[0].clone()
+                        match (try std.sys.write_text(out_path, pb_json)) {
+                            .Ok(_) => println_out("Compiled ${pb.steps.len()} step(s) to $out_path (params: ${pb.params.len()})")
+                            .Err(io_err) => {
+                                std.sys.Stdio.eprintln("vein: failed to write $out_path (${io_err.path})")
+                                return 1u8
+                            }
+                        }
+                    } else {
+                        println_out(pb_json)
+                    }
+                    return 0u8
+                }
+                if cmd == "run" {
+                    if opts.positionals.len() == 0 {
+                        std.sys.Stdio.eprintln("usage: vein run <PLAYBOOK_PATH> [--var key=val] [--session ID]")
+                        return 2u8
+                    }
+                    let pb_path = opts.positionals[0].clone()
+                    let raw_opt: Option<str> = try std.sys.Fs.read_text(pb_path)
+                    let .Some(raw_json) = raw_opt else {
+                        std.sys.Stdio.eprintln("vein: failed to read playbook '$pb_path'")
+                        return 1u8
+                    }
+                    let pb_opt: Option<Playbook> = try std.json.decode<Playbook>(raw_json)
+                    let .Some(pb) = pb_opt else {
+                        std.sys.Stdio.eprintln("vein: invalid playbook JSON in '$pb_path'")
+                        return 1u8
+                    }
+                    let vars = parse_kv_pairs(opts.vars.view_of())
+                    let open_opts = OpenCdpOpts {
+                        cdp_url: opts.cdp,
+                        auto_start: opts.cdp.is_none(),
+                        profile: profile,
+                        headed: opts.headed,
+                        engine: engine,
+                    }
+                    let (run_res, warm) = run_playbook_warm(opts.session, pb, vars.view_of(), open_opts, opts.allow_private, opts.approve, .None)
+                    close_optional_cdp(move warm)
+                    if opts.json_out {
+                        println_out(std.json.encode<PlaybookRunResult>(run_res))
+                    } else {
+                        println_out(render_playbook_run_result(run_res))
+                    }
+                    return if run_res.ok { 0u8 } else { 1u8 }
+                }
+                if cmd == "handoff" {
+                    let sub = if opts.positionals.len() > 0 { ascii_lower(opts.positionals[0]) } else { "start" }
+                    if sub == "resume" {
+                        let (res, warm) = handoff_resume_warm(opts.session, profile, opts.return_headless, opts.cdp, .None)
+                        close_optional_cdp(move warm)
+                        if opts.json_out {
+                            println_out(std.json.encode<ActionResult>(res))
+                        } else {
+                            println_out(render_action_result(res, true))
+                        }
+                        return if res.ok { 0u8 } else { 1u8 }
+                    }
+                    if sub != "start" {
+                        std.sys.Stdio.eprintln("usage: vein handoff [start|resume] [--reason TEXT] [--wait] [--headless]")
+                        return 2u8
+                    }
+                    let (start_res, warm1) = handoff_start_warm(opts.session, profile, opts.reason, opts.cdp, .None)
+                    close_optional_cdp(move warm1)
+                    if !start_res.ok {
+                        if opts.json_out {
+                            println_out(std.json.encode<ActionResult>(start_res))
+                        } else {
+                            println_out(render_action_result(start_res, false))
+                        }
+                        return 1u8
+                    }
+                    if opts.wait_enter {
+                        println_out(start_res.message)
+                        println_out("Press Enter when you are done in Chrome to resume...")
+                        let line_buf = std.bytes.Bytes.with_capacity(64)
+                        let _ = try std.sys.Stdio.read_in(mut line_buf)
+                        let (res_res, warm2) = handoff_resume_warm(opts.session, profile, opts.return_headless, opts.cdp, .None)
+                        close_optional_cdp(move warm2)
+                        if opts.json_out {
+                            println_out(std.json.encode<ActionResult>(res_res))
+                        } else {
+                            println_out(render_action_result(res_res, true))
+                        }
+                        return if res_res.ok { 0u8 } else { 1u8 }
+                    }
+                    if opts.json_out {
+                        println_out(std.json.encode<ActionResult>(start_res))
+                    } else {
+                        println_out(render_action_result(start_res, false))
+                    }
                     return 0u8
                 }
                 if cmd == "policy" {

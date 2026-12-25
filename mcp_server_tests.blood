@@ -44,6 +44,11 @@ test "mcp server handles initialize, tools/list, and tools/call end to end" {
             && r.contains("vein_tab_new")
             && r.contains("vein_tab_switch")
             && r.contains("vein_tab_close")
+            && r.contains("vein_apis")
+            && r.contains("vein_api_call")
+            && r.contains("vein_compile")
+            && r.contains("vein_run_playbook")
+            && r.contains("vein_handoff")
             && r.contains("vein_replay")
 
         let disc_reply = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"server/discover\",\"params\":{}}", .None)
@@ -56,9 +61,20 @@ test "mcp server handles initialize, tools/list, and tools/call end to end" {
             && r.contains("vein_tab_new")
             && r.contains("vein_tab_switch")
             && r.contains("vein_tab_close")
+            && r.contains("vein_apis")
+            && r.contains("vein_api_call")
+            && r.contains("vein_compile")
+            && r.contains("vein_run_playbook")
+            && r.contains("vein_handoff")
 
         let open_reply = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"vein_open\",\"arguments\":{\"url\":\"https://example.com/\",\"session_id\":\"m1\"}}}", .None)
         assert open_reply is .Some(r) && r.contains("Portal") && r.contains("@e1")
+
+        let apis_reply = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":41,\"method\":\"tools/call\",\"params\":{\"name\":\"vein_apis\",\"arguments\":{\"session_id\":\"m1\"}}}", .None)
+        assert apis_reply is .Some(r) && r.contains("[]") && r.contains("\"isError\":false")
+
+        let comp_reply = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"tools/call\",\"params\":{\"name\":\"vein_compile\",\"arguments\":{\"session_id\":\"m1\",\"name\":\"portal-open\"}}}", .None)
+        assert comp_reply is .Some(r) && r.contains("portal-open") && r.contains("https://example.com/")
 
         let act_reply = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"vein_act\",\"arguments\":{\"session_id\":\"m1\",\"action\":\"click\",\"target\":\"@e2\"}}}", .None)
         assert act_reply is .Some(r) && r.contains("needs_approval") && r.contains("\"isError\":true")

@@ -1,0 +1,144 @@
+namespace vein
+
+test "playbook compiles, parameterizes, replays with shifted refs, and falls back to AI" {
+    let home_html = """
+    <html><head><title>Store</title></head>
+    <body>
+      <a href="/items/shoes">Shoes</a>
+      <button id="pay">Confirm Payment</button>
+    </body></html>
+    """
+    let shifted_html = """
+    <html><head><title>Store v2</title></head>
+    <body>
+      <a href="/promo">Banner Promo</a>
+      <a href="/items/boots">Boots</a>
+      <button id="pay">Confirm Payment</button>
+    </body></html>
+    """
+    let broken_html = """
+    <html><head><title>Store v3</title></head>
+    <body>
+      <a href="/support">Help Center</a>
+    </body></html>
+    """
+    let target_html = """
+    <html><head><title>Boots Page</title></head>
+    <body>
+      <h1>Boots</h1>
+      <a href="/">Home</a>
+    </body></html>
+    """
+    let h1 = http.ClientHeaders.new()
+    h1.append("content-type", "text/html")?
+    let h2 = http.ClientHeaders.new()
+    h2.append("content-type", "text/html")?
+    let h3 = http.ClientHeaders.new()
+    h3.append("content-type", "text/html")?
+    let h4 = http.ClientHeaders.new()
+    h4.append("content-type", "text/html")?
+    let cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Url { url: "https://example.com/shoes" },
+                reply: .Ok { status: 200u16, headers: move h1, body: std.bytes.of_str(home_html) },
+            },
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Url { url: "https://example.com/boots" },
+                reply: .Ok { status: 200u16, headers: move h2, body: std.bytes.of_str(shifted_html) },
+            },
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Url { url: "https://example.com/broken" },
+                reply: .Ok { status: 200u16, headers: move h3, body: std.bytes.of_str(broken_html) },
+            },
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Url { url: "https://example.com/items/boots" },
+                reply: .Ok { status: 200u16, headers: move h4, body: std.bytes.of_str(target_html) },
+            },
+        ],
+    }
+
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Dns.Live,
+        http.DnsLookup,
+        sql.sqlite.Memory,
+        http.Client.Stub(move cfg),
+    } {
+        init_schema()?
+
+        let r1 = open_url("rec1", "https://example.com/shoes", "fast", .None, false, false)
+        assert r1.ok
+        let r2 = perform_action("rec1", "click", "@e1", "", false, .None)
+        let _ = r2
+
+        let steps = list_steps("rec1")?
+        let bindings = [("item", "shoes")]
+        let pb = compile_steps_to_playbook("rec1", "open-item", steps.view_of(), bindings, 1000)
+        assert pb.params.contains("item")
+        assert pb.steps.len() >= 1
+        assert pb.steps[0].url == "https://example.com/{{item}}"
+
+        let pb_json = std.json.encode<Playbook>(pb)
+        let pb_back = std.json.decode<Playbook>(pb_json)?
+        assert pb_back.name == "open-item"
+
+        // Replay against shifted page where target moved from @e1 to @e2.
+        let replay_pb = Playbook {
+            version: 1u64,
+            name: "shifted-replay",
+            source_session: "rec1",
+            lane: "fast",
+            created_at_ms: 1000,
+            params: ["item"],
+            steps: [
+                PlaybookStep { action: "open", url: "https://example.com/{{item}}" },
+                PlaybookStep { action: "click", selector: "a[href=\"/items/boots\"]", fallback_role: "link", fallback_name: "Boots" },
+            ],
+        }
+        let open_opts = OpenCdpOpts { cdp_url: .None, auto_start: false, profile: "default", headed: false }
+        let (run_ok, w1) = run_playbook_warm("s_replay", replay_pb.clone(), [("item", "boots")], open_opts.clone(), false, false, .None)
+        close_optional_cdp(move w1)
+        assert run_ok.ok
+        assert run_ok.steps_completed == 2
+        assert run_ok.final_url == "https://example.com/items/boots"
+
+        // Verify AI fallback when target disappears.
+        let (run_fb, w2) = run_playbook_warm("s_broken", replay_pb, [("item", "broken")], open_opts.clone(), false, false, .None)
+        close_optional_cdp(move w2)
+        assert !run_fb.ok
+        assert run_fb.status == "needs_ai_fallback"
+        assert run_fb.failed_step == 2
+        assert run_fb.final_map.contains("Help Center")
+
+        // Verify safety gate blocks unapproved high-risk step in playbook.
+        let risky_pb = Playbook {
+            version: 1u64,
+            name: "risky-pay",
+            source_session: "rec1",
+            lane: "fast",
+            created_at_ms: 1000,
+            params: [],
+            steps: [
+                PlaybookStep { action: "open", url: "https://example.com/shoes" },
+                PlaybookStep { action: "click", selector: "#pay", fallback_role: "button", fallback_name: "Confirm Payment" },
+            ],
+        }
+        let (run_risk, w3) = run_playbook_warm("s_risky", risky_pb, [], open_opts, false, false, .None)
+        close_optional_cdp(move w3)
+        assert !run_risk.ok
+        assert run_risk.status == "needs_approval"
+        assert run_risk.failed_step == 2
+    }
+}

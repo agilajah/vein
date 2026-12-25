@@ -26,6 +26,7 @@ pub linear struct CdpSession {
     pub base_url: str
     pub ws_url: str
     pub tab_id: str
+    pub session_id: str
 }
 
 @derive(std.Json, Eq, Show)
@@ -56,6 +57,7 @@ priv struct CdpExtractPayload {
     pub text_excerpt: str = ""
     pub elements: Vec<CdpRawElement> = []
     pub webmcp_tools: Vec<WebMcpTool> = []
+    pub discovered_apis: Vec<ApiEndpoint> = []
     pub warnings: Vec<str> = []
 }
 
@@ -64,6 +66,16 @@ priv struct CdpActionOutcome {
     pub ok: bool = false
     pub error: str = ""
     pub output: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+priv struct CdpApiOutcome {
+    pub ok: bool = false
+    pub http_status: u64 = 0u64
+    pub content_type: str = ""
+    pub url: str = ""
+    pub body: str = ""
+    pub error: str = ""
 }
 
 pub fn sanitize_profile_name(raw: str) -> str {
@@ -92,9 +104,35 @@ pub fn profile_default_port(profile: str) -> u16 {
     (9223u64 + h).to_u16()
 }
 
-pub fn build_cdp_command(id: u64, method: str, params_json: str) -> str {
+pub fn normalize_engine_name(raw: str) -> str {
+    let low = ascii_lower(raw.trim())
+    if low == "lightpanda" || low == "lp" {
+        "lightpanda"
+    } else {
+        "chrome"
+    }
+}
+
+pub fn engine_default_port(engine: str, profile: str) -> u16 {
+    let base = profile_default_port(profile)
+    if normalize_engine_name(engine) == "lightpanda" {
+        base + 100u16
+    } else {
+        base
+    }
+}
+
+pub fn build_cdp_command_scoped(id: u64, session_id: str, method: str, params_json: str) -> str {
     let params = if params_json.trim().is_empty() { "{}" } else { params_json.clone() }
-    "{\"id\":$id,\"method\":\"${escape_json_str(method)}\",\"params\":$params}"
+    if session_id.is_empty() {
+        "{\"id\":$id,\"method\":\"${escape_json_str(method)}\",\"params\":$params}"
+    } else {
+        "{\"id\":$id,\"sessionId\":\"${escape_json_str(session_id)}\",\"method\":\"${escape_json_str(method)}\",\"params\":$params}"
+    }
+}
+
+priv fn build_cdp_command(id: u64, method: str, params_json: str) -> str {
+    build_cdp_command_scoped(id, "", method, params_json)
 }
 
 pub fn escape_json_str(s: str) -> str {
@@ -189,11 +227,221 @@ pub fn parse_cdp_response(msg: str, expected_id: u64) -> CdpParsed {
     .MatchOk { result_json: msg.clone() }
 }
 
+pub fn cdp_network_hook_js() -> str {
+    """
+    (() => {
+      if (window.__veinNetHooked) return;
+      window.__veinNetHooked = true;
+      window.__veinNet = window.__veinNet || [];
+      const shallowType = (v) => {
+        if (v === null) return 'null';
+        if (Array.isArray(v)) return 'array[' + v.length + ']';
+        return typeof v;
+      };
+      const shapeOf = (v) => {
+        try {
+          if (v === null) return 'null';
+          if (Array.isArray(v)) {
+            if (v.length > 0 && v[0] && typeof v[0] === 'object' && !Array.isArray(v[0])) {
+              const keys = Object.keys(v[0]).slice(0, 6).join(',');
+              return ('array[' + v.length + '] of {' + keys + '}').slice(0, 140);
+            }
+            return 'array[' + v.length + ']';
+          }
+          if (typeof v === 'object') {
+            const parts = Object.keys(v).slice(0, 8).map(k => k + ':' + shallowType(v[k]));
+            return ('object{' + parts.join(',') + '}').slice(0, 140);
+          }
+          return typeof v;
+        } catch (e) {
+          return '';
+        }
+      };
+      const extractReqKeys = (body) => {
+        try {
+          if (typeof body === 'string') {
+            const t = body.trim();
+            if (t.startsWith('{')) {
+              const obj = JSON.parse(t);
+              if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+                return Object.keys(obj).slice(0, 10);
+              }
+            }
+          }
+        } catch (e) {}
+        return [];
+      };
+      const record = (entry) => {
+        try {
+          const list = window.__veinNet;
+          const key = entry.method + '|' + entry.url;
+          for (let i = 0; i < list.length; i++) {
+            const cur = list[i];
+            if ((cur.method + '|' + cur.url) === key) {
+              cur.count = (cur.count || 1) + 1;
+              if (entry.status) cur.status = entry.status;
+              if (entry.content_type) cur.content_type = entry.content_type;
+              if (entry.is_json) cur.is_json = true;
+              if (entry.response_shape) cur.response_shape = entry.response_shape;
+              if (entry.request_keys && entry.request_keys.length) cur.request_keys = entry.request_keys;
+              if (entry.duration_ms) cur.duration_ms = entry.duration_ms;
+              return;
+            }
+          }
+          if (list.length < 30) {
+            list.push({
+              method: entry.method || 'GET',
+              url: entry.url || '',
+              status: entry.status || 0,
+              content_type: entry.content_type || '',
+              request_keys: entry.request_keys || [],
+              response_shape: entry.response_shape || '',
+              is_json: !!entry.is_json,
+              count: 1,
+              duration_ms: entry.duration_ms || 0
+            });
+          }
+        } catch (e) {}
+      };
+      if (typeof window.fetch === 'function') {
+        const origFetch = window.fetch;
+        window.fetch = function(input, init) {
+          const start = Date.now();
+          let rawUrl = '';
+          let method = 'GET';
+          let reqKeys = [];
+          try {
+            if (typeof input === 'string') rawUrl = input;
+            else if (input && typeof input.url === 'string') rawUrl = input.url;
+            else if (input && typeof input.toString === 'function') rawUrl = input.toString();
+            if (init && init.method) method = String(init.method).toUpperCase();
+            else if (input && input.method) method = String(input.method).toUpperCase();
+            if (init && init.body !== undefined) reqKeys = extractReqKeys(init.body);
+          } catch (e) {}
+          const absUrl = (() => { try { return new URL(rawUrl, location.href).href; } catch (e) { return rawUrl; } })();
+          return origFetch.apply(this, arguments).then((resp) => {
+            try {
+              const ct = (resp.headers && resp.headers.get && resp.headers.get('content-type')) || '';
+              const isJson = ct.toLowerCase().includes('json');
+              const dur = Math.max(0, Date.now() - start);
+              const base = {
+                method,
+                url: absUrl,
+                status: resp.status || 0,
+                content_type: ct.slice(0, 80),
+                request_keys: reqKeys,
+                response_shape: '',
+                is_json: isJson,
+                duration_ms: dur
+              };
+              record(base);
+              if (isJson && resp.clone) {
+                resp.clone().text().then((txt) => {
+                  if (txt && txt.length <= 65536) {
+                    try {
+                      base.response_shape = shapeOf(JSON.parse(txt));
+                      record({ method, url: absUrl, response_shape: base.response_shape, is_json: true });
+                    } catch (e) {}
+                  }
+                }).catch(() => {});
+              }
+            } catch (e) {}
+            return resp;
+          });
+        };
+      }
+      if (typeof XMLHttpRequest === 'function') {
+        const origOpen = XMLHttpRequest.prototype.open;
+        const origSend = XMLHttpRequest.prototype.send;
+        XMLHttpRequest.prototype.open = function(method, url) {
+          try {
+            this.__veinMethod = String(method || 'GET').toUpperCase();
+            this.__veinUrl = new URL(String(url || ''), location.href).href;
+          } catch (e) {
+            this.__veinMethod = String(method || 'GET').toUpperCase();
+            this.__veinUrl = String(url || '');
+          }
+          return origOpen.apply(this, arguments);
+        };
+        XMLHttpRequest.prototype.send = function(body) {
+          const start = Date.now();
+          const reqKeys = extractReqKeys(body);
+          this.addEventListener('loadend', () => {
+            try {
+              const ct = this.getResponseHeader('content-type') || '';
+              const isJson = ct.toLowerCase().includes('json');
+              let shape = '';
+              if (isJson && (!this.responseType || this.responseType === 'text') && this.responseText && this.responseText.length <= 65536) {
+                try { shape = shapeOf(JSON.parse(this.responseText)); } catch (e) {}
+              } else if (isJson && this.responseType === 'json' && this.response !== null) {
+                shape = shapeOf(this.response);
+              }
+              record({
+                method: this.__veinMethod || 'GET',
+                url: this.__veinUrl || '',
+                status: this.status || 0,
+                content_type: ct.slice(0, 80),
+                request_keys: reqKeys,
+                response_shape: shape,
+                is_json: isJson,
+                duration_ms: Math.max(0, Date.now() - start)
+              });
+            } catch (e) {}
+          });
+          return origSend.apply(this, arguments);
+        };
+      }
+    })();
+    """
+}
+
+pub fn cdp_api_call_js(method: str, url: str, body_json: str) -> str {
+    let m = escape_json_str(ascii_lower(method.trim()))
+    let u = escape_json_str(url)
+    let b = escape_json_str(body_json)
+    """
+    (async () => {
+      try {
+        const method = "$m".toUpperCase();
+        const url = "$u";
+        const bodyStr = "$b";
+        const opts = { method, credentials: 'include' };
+        if (bodyStr && method !== 'GET' && method !== 'HEAD') {
+          opts.headers = { 'Content-Type': 'application/json' };
+          opts.body = bodyStr;
+        }
+        const resp = await fetch(url, opts);
+        const ct = (resp.headers && resp.headers.get && resp.headers.get('content-type')) || '';
+        const text = await resp.text();
+        const body = text.length > 16000 ? text.slice(0, 16000) + '...[truncated]' : text;
+        return JSON.stringify({
+          ok: resp.ok,
+          http_status: resp.status || 0,
+          content_type: ct.slice(0, 80),
+          url: resp.url || url,
+          body,
+          error: ''
+        });
+      } catch (e) {
+        return JSON.stringify({
+          ok: false,
+          http_status: 0,
+          content_type: '',
+          url: "$u",
+          body: '',
+          error: String(e && e.message ? e.message : e)
+        });
+      }
+    })()
+    """
+}
+
 pub fn cdp_inspector_js() -> str {
     """
     (async () => {
       const warnings = [];
       const webmcp_tools = [];
+      if (!window.__veinNet) window.__veinNet = [];
       try {
         const mc = navigator.modelContext;
         if (mc) {
@@ -309,12 +557,37 @@ pub fn cdp_inspector_js() -> str {
       }
       const baseText = ((document.body && document.body.innerText) || '').replace(/\\s+/g, ' ').trim();
       const bodyText = (baseText + (shadowTexts.length ? (' ' + shadowTexts.join(' ')) : '')).trim().slice(0, 2000);
+      const discovered_apis = Array.isArray(window.__veinNet) ? window.__veinNet.slice(0, 30) : [];
+      try {
+        const seen = new Set(discovered_apis.map(a => a.url));
+        const resEntries = performance.getEntriesByType('resource') || [];
+        for (const e of resEntries) {
+          if (discovered_apis.length >= 30) break;
+          if (!e || !e.name) continue;
+          if (e.initiatorType !== 'fetch' && e.initiatorType !== 'xmlhttprequest') continue;
+          if (seen.has(e.name)) continue;
+          seen.add(e.name);
+          const nm = String(e.name);
+          discovered_apis.push({
+            method: 'GET',
+            url: nm,
+            status: e.responseStatus || 0,
+            content_type: '',
+            request_keys: [],
+            response_shape: '',
+            is_json: nm.includes('/api') || nm.includes('.json'),
+            count: 1,
+            duration_ms: Math.round(e.duration || 0)
+          });
+        }
+      } catch (e) {}
       return JSON.stringify({
         url: location.href,
         title: document.title || '',
         text_excerpt: bodyText,
         elements,
         webmcp_tools,
+        discovered_apis,
         warnings
       });
     })()
@@ -491,6 +764,7 @@ pub fn decode_cdp_snapshot(payload_json: str, now_ms: i64) -> PageSnapshot fails
         text_excerpt: payload.text_excerpt,
         elements: move elements,
         webmcp_tools: payload.webmcp_tools,
+        discovered_apis: payload.discovered_apis,
         warnings: payload.warnings,
         needs_js_hint: false,
         captured_at_ms: now_ms,
@@ -519,6 +793,15 @@ priv fn extract_runtime_value_json(cdp_envelope_json: str) -> str fails { CdpErr
     match val_opt {
         .Some(v) => v
         .None => fail CdpError { message: "CDP Runtime.evaluate returned no string value" }
+    }
+}
+
+pub fn extract_session_id_json(cdp_envelope_json: str) -> str fails { CdpError } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(cdp_envelope_json).view_of())
+    let sid_opt: Option<str> = try { cur.field("result")?.field("sessionId")?.as_str()? }
+    match sid_opt {
+        .Some(v) => v
+        .None => fail CdpError { message: "CDP Target.attachToTarget returned no sessionId" }
     }
 }
 
@@ -644,14 +927,39 @@ priv fn cdp_browser_ws_url(cdp_http_base: str) -> str needs { std.sys.Net, std.s
     cdp_discover_ws(base)?
 }
 
-priv fn cdp_send_and_wait(
+pub fn find_lightpanda_binary() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("VEIN_LIGHTPANDA_BIN") is .Some(env_bin) {
+        if !env_bin.is_empty() && (std.sys.Fs.exists(env_bin) ?? false) {
+            return .Some(env_bin)
+        }
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let candidates: Vec<str> = [
+        "/opt/homebrew/bin/lightpanda",
+        "/usr/local/bin/lightpanda",
+        "/usr/bin/lightpanda",
+    ]
+    if !home.is_empty() {
+        candidates.push("$home/.local/bin/lightpanda")
+        candidates.push("$home/.lightpanda/lightpanda")
+    }
+    for path in candidates {
+        if (std.sys.Fs.exists(path) ?? false) {
+            return .Some(path.clone())
+        }
+    }
+    .None
+}
+
+priv fn cdp_send_and_wait_scoped(
     mut ws: http.WsConn,
     id: u64,
+    session_id: str,
     method: str,
     params_json: str,
     timeout_ms: u64,
 ) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { CdpError } {
-    let cmd = build_cdp_command(id, method, params_json)
+    let cmd = build_cdp_command_scoped(id, session_id, method, params_json)
     let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000
     try {
         ws.send_text(cmd, deadline)?
@@ -659,7 +967,7 @@ priv fn cdp_send_and_wait(
         _ => fail CdpError { message: "failed sending CDP command $method" }
     }
     loop (step: u64 = 0) {
-        if step > 200 || std.sys.Clock.now() > deadline {
+        if step > 400 || std.sys.Clock.now() > deadline {
             fail CdpError { message: "timed out waiting for CDP response to $method" }
         }
         let ev_opt = try {
@@ -677,7 +985,15 @@ priv fn cdp_send_and_wait(
                                 match parse_cdp_response(txt, id) {
                                     .MatchOk { result_json } => return result_json
                                     .MatchError { message } => fail CdpError { message: "$method failed: $message" }
-                                    .IgnoreEvent => continue(step + 1)
+                                    .IgnoreEvent => {
+                                        if txt.contains("\"Page.javascriptDialogOpening\"") {
+                                            let accept = txt.contains("\"type\":\"alert\"")
+                                            let dlg_params = if accept { "{\"accept\":true}" } else { "{\"accept\":false}" }
+                                            let dlg_cmd = build_cdp_command_scoped(900_000u64 + step, session_id, "Page.handleJavaScriptDialog", dlg_params)
+                                            let _ = try ws.send_text(dlg_cmd, deadline)
+                                        }
+                                        continue(step + 1)
+                                    }
                                 }
                             }
                             .Binary(_) => continue(step + 1)
@@ -691,25 +1007,37 @@ priv fn cdp_send_and_wait(
     }
 }
 
-priv fn cdp_eval_string(
+priv fn cdp_send_and_wait(
+    mut ws: http.WsConn,
+    id: u64,
+    method: str,
+    params_json: str,
+    timeout_ms: u64,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { CdpError } {
+    cdp_send_and_wait_scoped(mut ws, id, "", method, params_json, timeout_ms)?
+}
+
+priv fn cdp_eval_string_scoped(
     mut ws: http.WsConn,
     mut next_id: u64,
+    session_id: str,
     expr: str,
 ) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { CdpError } {
     let id = next_id
     next_id += 1
     let params = "{\"expression\":\"${escape_json_str(expr)}\",\"returnByValue\":true,\"awaitPromise\":true}"
-    let resp = cdp_send_and_wait(mut ws, id, "Runtime.evaluate", params, 15_000)?
+    let resp = cdp_send_and_wait_scoped(mut ws, id, session_id, "Runtime.evaluate", params, 15_000)?
     extract_runtime_value_json(resp)?
 }
 
-priv fn cdp_wait_ready_fast(
+priv fn cdp_wait_ready_fast_scoped(
     mut ws: http.WsConn,
     mut next_id: u64,
+    session_id: str,
     expect_navigation: bool,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     if !expect_navigation {
-        let now_ready: Option<str> = try cdp_eval_string(mut ws, mut next_id, "document.readyState")
+        let now_ready: Option<str> = try cdp_eval_string_scoped(mut ws, mut next_id, session_id, "document.readyState")
         if now_ready is .Some(st) {
             if st == "complete" {
                 return
@@ -717,7 +1045,7 @@ priv fn cdp_wait_ready_fast(
         }
     }
     for _ in 0..80 {
-        let ready_opt: Option<str> = try cdp_eval_string(mut ws, mut next_id, "document.readyState")
+        let ready_opt: Option<str> = try cdp_eval_string_scoped(mut ws, mut next_id, session_id, "document.readyState")
         if ready_opt is .Some(st) {
             if st == "complete" {
                 return
@@ -794,18 +1122,65 @@ pub fn cdp_tab_close(
     info.id
 }
 
+priv fn cdp_http_base_to_ws(base: str) -> str {
+    if base.starts_with("https://") {
+        let rest: view str = base[8..base.len()]
+        "wss://${rest.to_owned()}"
+    } else if base.starts_with("http://") {
+        let rest: view str = base[7..base.len()]
+        "ws://${rest.to_owned()}"
+    } else {
+        base.clone()
+    }
+}
+
 pub fn cdp_session_connect_tab(
     cdp_http_base: str,
     preferred_tab_id: Option<str>,
 ) -> CdpSession needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { CdpError } {
     let base = normalize_cdp_base(cdp_http_base)
-    let (tab_id, ws_url) = cdp_discover_tab(base, preferred_tab_id)?
+    let disc_opt: Option<(str, str)> = try cdp_discover_tab(base, preferred_tab_id)
+    let (tab_id, ws_url, use_flattened) = match disc_opt {
+        .Some(pair) => {
+            let (tid, u) = pair
+            (tid, u, false)
+        }
+        .None => {
+            let bws_opt: Option<str> = try cdp_browser_ws_url(base)
+            let bws = match bws_opt {
+                .Some(u) => if !u.is_empty() { u } else { cdp_http_base_to_ws(base) }
+                .None => cdp_http_base_to_ws(base)
+            }
+            ("", bws, true)
+        }
+    }
     let ws = cdp_connect_ws(ws_url)?
     let next_id: u64 = 1
+    let session_id = ""
+    let final_tab_id = tab_id
+    if use_flattened {
+        let flat_res = try {
+            let ct_resp = cdp_send_and_wait_scoped(mut ws, next_id, "", "Target.createTarget", "{\"url\":\"about:blank\"}", 10_000)?
+            next_id += 1
+            let tid = extract_target_id_json(ct_resp)?
+            final_tab_id = tid.clone()
+            let att_params = "{\"targetId\":\"${escape_json_str(tid)}\",\"flatten\":true}"
+            let att_resp = cdp_send_and_wait_scoped(mut ws, next_id, "", "Target.attachToTarget", att_params, 10_000)?
+            next_id += 1
+            session_id = extract_session_id_json(att_resp)?
+        }
+        match flat_res {
+            .Ok(_) => ()
+            .Err(e) => {
+                http.WsConn.abort(move ws)
+                fail e
+            }
+        }
+    }
     let init_res = try {
-        let _ = cdp_send_and_wait(mut ws, next_id, "Page.enable", "{}", 5_000)?
+        let _ = cdp_send_and_wait_scoped(mut ws, next_id, session_id, "Page.enable", "{}", 5_000)?
         next_id += 1
-        let _ = cdp_send_and_wait(mut ws, next_id, "Runtime.enable", "{}", 5_000)?
+        let _ = cdp_send_and_wait_scoped(mut ws, next_id, session_id, "Runtime.enable", "{}", 5_000)?
         next_id += 1
     }
     match init_res {
@@ -815,12 +1190,16 @@ pub fn cdp_session_connect_tab(
             fail e
         }
     }
+    let hook_params = "{\"source\":\"${escape_json_str(cdp_network_hook_js())}\"}"
+    let _ = try cdp_send_and_wait_scoped(mut ws, next_id, session_id, "Page.addScriptToEvaluateOnNewDocument", hook_params, 5_000)
+    next_id += 1
     CdpSession {
         ws: move ws,
         next_id: next_id,
         base_url: base,
         ws_url: ws_url,
-        tab_id: tab_id,
+        tab_id: final_tab_id,
+        session_id: session_id,
     }
 }
 
@@ -837,8 +1216,8 @@ pub fn cdp_session_snapshot(
     mut s: CdpSession,
     now_ms: i64,
 ) -> PageSnapshot needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { CdpError } {
-    cdp_wait_ready_fast(mut s.ws, mut s.next_id, false)
-    let payload_json = cdp_eval_string(mut s.ws, mut s.next_id, cdp_inspector_js())?
+    cdp_wait_ready_fast_scoped(mut s.ws, mut s.next_id, s.session_id, false)
+    let payload_json = cdp_eval_string_scoped(mut s.ws, mut s.next_id, s.session_id, cdp_inspector_js())?
     decode_cdp_snapshot(payload_json, now_ms)?
 }
 
@@ -850,10 +1229,10 @@ pub fn cdp_session_open_and_snapshot(
     let id = s.next_id
     s.next_id += 1
     let nav_params = "{\"url\":\"${escape_json_str(url)}\"}"
-    let _ = cdp_send_and_wait(mut s.ws, id, "Page.navigate", nav_params, 15_000)?
+    let _ = cdp_send_and_wait_scoped(mut s.ws, id, s.session_id, "Page.navigate", nav_params, 15_000)?
     std.sys.Clock.sleep(std.time.millis(30))
-    cdp_wait_ready_fast(mut s.ws, mut s.next_id, true)
-    let payload_json = cdp_eval_string(mut s.ws, mut s.next_id, cdp_inspector_js())?
+    cdp_wait_ready_fast_scoped(mut s.ws, mut s.next_id, s.session_id, true)
+    let payload_json = cdp_eval_string_scoped(mut s.ws, mut s.next_id, s.session_id, cdp_inspector_js())?
     decode_cdp_snapshot(payload_json, now_ms)?
 }
 
@@ -864,7 +1243,7 @@ pub fn cdp_session_action_and_snapshot(
     value: str,
     now_ms: i64,
 ) -> (str, PageSnapshot) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { CdpError } {
-    let act_json = cdp_eval_string(mut s.ws, mut s.next_id, cdp_action_js(action, selector, value))?
+    let act_json = cdp_eval_string_scoped(mut s.ws, mut s.next_id, s.session_id, cdp_action_js(action, selector, value))?
     let outcome = try {
         std.json.decode<CdpActionOutcome>(act_json)?
     } catch {
@@ -873,8 +1252,8 @@ pub fn cdp_session_action_and_snapshot(
     if !outcome.ok {
         fail CdpError { message: if outcome.error.is_empty() { "CDP action failed" } else { outcome.error } }
     }
-    cdp_wait_ready_fast(mut s.ws, mut s.next_id, false)
-    let payload_json = cdp_eval_string(mut s.ws, mut s.next_id, cdp_inspector_js())?
+    cdp_wait_ready_fast_scoped(mut s.ws, mut s.next_id, s.session_id, false)
+    let payload_json = cdp_eval_string_scoped(mut s.ws, mut s.next_id, s.session_id, cdp_inspector_js())?
     let snap = decode_cdp_snapshot(payload_json, now_ms)?
     (outcome.output, move snap)
 }
@@ -890,9 +1269,9 @@ pub fn cdp_session_wait_and_snapshot(
     let deadline_ns = start_ns + budget_ms * 1_000_000
     let probe_js = cdp_wait_probe_js(target)
     loop () {
-        let state = cdp_eval_string(mut s.ws, mut s.next_id, probe_js)?
+        let state = cdp_eval_string_scoped(mut s.ws, mut s.next_id, s.session_id, probe_js)?
         if state == "ready" {
-            let payload_json = cdp_eval_string(mut s.ws, mut s.next_id, cdp_inspector_js())?
+            let payload_json = cdp_eval_string_scoped(mut s.ws, mut s.next_id, s.session_id, cdp_inspector_js())?
             return decode_cdp_snapshot(payload_json, now_ms)?
         }
         if std.sys.Clock.now() >= deadline_ns {
@@ -907,8 +1286,79 @@ pub fn cdp_session_screenshot_b64(
 ) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { CdpError } {
     let id = s.next_id
     s.next_id += 1
-    let resp = cdp_send_and_wait(mut s.ws, id, "Page.captureScreenshot", "{\"format\":\"png\"}", 15_000)?
+    let resp = cdp_send_and_wait_scoped(mut s.ws, id, s.session_id, "Page.captureScreenshot", "{\"format\":\"png\"}", 15_000)?
     extract_screenshot_b64(resp)?
+}
+
+pub fn cdp_session_api_call(
+    mut s: CdpSession,
+    method: str,
+    url: str,
+    body_json: str,
+) -> ApiCallResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { CdpError } {
+    let out_json = cdp_eval_string_scoped(mut s.ws, mut s.next_id, s.session_id, cdp_api_call_js(method, url, body_json))?
+    let outcome = try {
+        std.json.decode<CdpApiOutcome>(out_json)?
+    } catch {
+        _ => fail CdpError { message: "failed to parse CDP API call outcome: $out_json" }
+    }
+    let m_up = method.trim()
+    if !outcome.error.is_empty() {
+        return ApiCallResult {
+            ok: false,
+            status: "error",
+            http_status: outcome.http_status,
+            content_type: outcome.content_type,
+            url: outcome.url,
+            method: m_up.clone(),
+            message: outcome.error,
+            body: "",
+            warnings: [],
+        }
+    }
+    ApiCallResult {
+        ok: outcome.ok,
+        status: if outcome.ok { "ok" } else { "http_error" },
+        http_status: outcome.http_status,
+        content_type: outcome.content_type,
+        url: outcome.url,
+        method: m_up.clone(),
+        message: "HTTP ${outcome.http_status}",
+        body: outcome.body,
+        warnings: [],
+    }
+}
+
+pub fn cdp_browser_close(
+    cdp_http_base: str,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let base = normalize_cdp_base(cdp_http_base)
+    if !cdp_is_alive(base) {
+        return true
+    }
+    let bws_opt: Option<str> = try cdp_browser_ws_url(base)
+    if bws_opt is .Some(bws) {
+        let ws_opt: Option<http.WsConn> = try cdp_connect_ws(bws)
+        match move ws_opt {
+            .Some(ws) => {
+                let _ = try cdp_send_and_wait(mut ws, 1, "Browser.close", "{}", 3_000)
+                http.WsConn.abort(move ws)
+            }
+            .None => ()
+        }
+    }
+    for _ in 0..25 {
+        if !cdp_is_alive(base) {
+            std.sys.Clock.sleep(std.time.millis(250))
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    let gone = !cdp_is_alive(base)
+    if gone {
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+    gone
 }
 
 pub fn cdp_open_and_snapshot(
@@ -952,7 +1402,7 @@ pub fn cdp_capture_screenshot_b64(
     cdp_session_screenshot_b64(mut ses)?
 }
 
-priv fn cdp_is_alive(cdp_http_base: str) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+pub fn cdp_is_alive(cdp_http_base: str) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
     let base = normalize_cdp_base(cdp_http_base)
     let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
     provide { http.ClientFetch(cfg) } {
@@ -966,8 +1416,60 @@ priv fn cdp_is_alive(cdp_http_base: str) -> bool needs { std.sys.Net, std.sys.Cl
     }
 }
 
-pub fn resolve_or_autostart_cdp_profile(
+pub fn launch_lightpanda_daemon(
+    port: u16,
+) -> u32 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { CdpError } {
+    let bin_opt = find_lightpanda_binary()
+    let .Some(bin) = bin_opt else { fail CdpError { message: "No lightpanda binary found. Install Lightpanda, set VEIN_LIGHTPANDA_BIN, or pass --cdp URL." } }
+    let args: Vec<str> = [
+        "serve",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "$port",
+    ]
+    let cmd = std.sys.Command {
+        program: bin,
+        args: move args,
+        cwd: "",
+        stdout: .Null,
+        stderr: .Null,
+        timeout_ns: 0,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: false,
+        detached: true,
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        err => fail CdpError { message: "failed to spawn Lightpanda: ${err.path}" }
+    }
+    let detach_res = std.sys.IoChild.detach(move child)
+    let pid = match move detach_res {
+        .Ok(p) => p
+        .Err(std.sys.IoDetachError { child: ch, error: _ }) => {
+            std.sys.IoChild.abort(move ch)
+            fail CdpError { message: "failed to detach Lightpanda process" }
+        }
+    }
+    let base = "http://127.0.0.1:$port"
+    for _ in 0..25 {
+        if cdp_is_alive(base) {
+            return pid
+        }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+    fail CdpError { message: "Lightpanda started (pid $pid) but CDP did not respond at $base/json/version within 5s" }
+}
+
+pub fn resolve_or_autostart_cdp_engine(
     explicit_cdp: Option<str>,
+    engine: str,
     profile: str,
     headed: bool,
 ) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { CdpError } {
@@ -981,8 +1483,9 @@ pub fn resolve_or_autostart_cdp_profile(
             return normalize_cdp_base(env_u)
         }
     }
+    let eng = normalize_engine_name(engine)
     let clean_profile = sanitize_profile_name(profile)
-    let port: u16 = profile_default_port(clean_profile)
+    let port: u16 = engine_default_port(eng, clean_profile)
     if std.sys.Env.var("VEIN_CDP_PORT") is .Some(ps) {
         let p_opt: Option<u64> = try std.num.parse_u64(ps)
         if p_opt is .Some(p) {
@@ -997,13 +1500,25 @@ pub fn resolve_or_autostart_cdp_profile(
     }
     if std.sys.Env.var("VEIN_NO_AUTOSTART") is .Some(no_auto) {
         if !no_auto.is_empty() {
-            fail CdpError { message: "Chrome is not running at $base and VEIN_NO_AUTOSTART is set" }
+            fail CdpError { message: "$eng is not running at $base and VEIN_NO_AUTOSTART is set" }
         }
+    }
+    if eng == "lightpanda" {
+        let _ = launch_lightpanda_daemon(port)?
+        return base
     }
     let home = std.sys.Env.var("HOME") ?? "/tmp"
     let profile_dir = "$home/.vein/profiles/$clean_profile"
     let _ = launch_chrome_daemon(port, headed, profile_dir)?
     base
+}
+
+pub fn resolve_or_autostart_cdp_profile(
+    explicit_cdp: Option<str>,
+    profile: str,
+    headed: bool,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { CdpError } {
+    resolve_or_autostart_cdp_engine(explicit_cdp, "chrome", profile, headed)?
 }
 
 pub fn resolve_or_autostart_cdp(
@@ -1013,14 +1528,16 @@ pub fn resolve_or_autostart_cdp(
     resolve_or_autostart_cdp_profile(explicit_cdp, "default", headed)?
 }
 
-pub fn launch_chrome_daemon(
+pub fn launch_chrome_daemon_at(
     port: u16,
     headed: bool,
     user_data_dir: str,
+    initial_url: str,
 ) -> u32 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { CdpError } {
     let bin_opt = find_chrome_binary()
     let .Some(bin) = bin_opt else { fail CdpError { message: "No Chrome/Chromium/Brave binary found. Set VEIN_CHROME_BIN or pass --cdp URL." } }
     let _ = try std.sys.Fs.make_dir_all(user_data_dir)
+    let start_url = if initial_url.trim().is_empty() { "about:blank" } else { initial_url.clone() }
     let args: Vec<str> = [
         "--remote-debugging-port=$port",
         "--user-data-dir=$user_data_dir",
@@ -1031,7 +1548,7 @@ pub fn launch_chrome_daemon(
     if !headed {
         args.push("--headless=new")
     }
-    args.push("about:blank")
+    args.push(start_url)
     let cmd = std.sys.Command {
         program: bin,
         args: move args,
@@ -1072,4 +1589,12 @@ pub fn launch_chrome_daemon(
         std.sys.Clock.sleep(std.time.millis(200))
     }
     fail CdpError { message: "Chrome started (pid $pid) but CDP did not respond at $ver_url within 5s" }
+}
+
+pub fn launch_chrome_daemon(
+    port: u16,
+    headed: bool,
+    user_data_dir: str,
+) -> u32 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { CdpError } {
+    launch_chrome_daemon_at(port, headed, user_data_dir, "about:blank")?
 }

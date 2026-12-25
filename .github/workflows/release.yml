@@ -1,0 +1,114 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.2.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: macos-arm64
+            blood_cpu: ""
+          - os: ubuntu-latest
+            target: linux-x86_64
+            blood_cpu: ""
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+            blood_cpu: "generic"
+    env:
+      BLOOD_VERSION: "0.0.19"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine release tag
+        id: meta
+        shell: bash
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$HOME/.local/blood"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          archive="blood-${BLOOD_VERSION}-${{ matrix.target }}.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          curl -fsSL "$base/$archive" -o "$tmp/$archive"
+          curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
+          (
+            cd "$tmp"
+            grep "  $archive\$" SHA256SUMS.txt > archive.sha256
+            if command -v sha256sum >/dev/null; then
+              sha256sum -c archive.sha256
+            else
+              shasum -a 256 -c archive.sha256
+            fi
+          )
+          mkdir -p "$dir"
+          tar -xzf "$tmp/$archive" -C "$dir"
+          echo "$dir" >> "$GITHUB_PATH"
+          "$dir/blood" --version
+
+      - name: Build and package release tarball
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "${{ matrix.blood_cpu }}" ]; then
+            export BLOOD_CPU="${{ matrix.blood_cpu }}"
+          fi
+          blood test
+          blood check
+          blood build vein.main --release -o ./vein
+          ./vein --version
+          OUT="vein-${{ steps.meta.outputs.tag }}-${{ matrix.target }}.tar.gz"
+          tar -czf "$OUT" vein README.md
+          echo "archive=$OUT" >> "$GITHUB_OUTPUT"
+        id: pkg
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: ${{ steps.pkg.outputs.archive }}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          cd dist
+          sha256sum vein-*.tar.gz > SHA256SUMS.txt
+          ls -la
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "${{ github.repository }}" --clobber vein-*.tar.gz SHA256SUMS.txt
+          else
+            gh release create "$TAG" --repo "${{ github.repository }}" --title "vein $TAG" --generate-notes vein-*.tar.gz SHA256SUMS.txt
+          fi

@@ -82,11 +82,65 @@ priv struct McpPolicyArgs {
     pub blocked_domains: Option<Vec<str>> = .None
 }
 
+@derive(std.Json)
+priv struct McpApisArgs {
+    pub session_id: str = "default"
+}
+
+@derive(std.Json)
+priv struct McpApiCallArgs {
+    pub session_id: str = "default"
+    pub method: str = "GET"
+    pub url: str = ""
+    pub body_json: str = ""
+    pub approved: bool = false
+}
+
+@derive(std.Json)
+priv struct McpCompileArgs {
+    pub session_id: str = "default"
+    pub name: str = ""
+    pub path: str = ""
+    pub params: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct McpRunPlaybookArgs {
+    pub session_id: str = "default"
+    pub path: str = ""
+    pub playbook_json: str = ""
+    pub vars: Vec<str> = []
+    pub allow_private_ips: bool = false
+    pub approved: bool = false
+}
+
+@derive(std.Json)
+priv struct McpHandoffArgs {
+    pub session_id: str = "default"
+    pub mode: str = "start"
+    pub reason: str = ""
+    pub return_to_headless: bool = false
+}
+
+pub fn parse_kv_pairs(items: [str]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for raw in items {
+        let eq = raw.find("=") ?? std.u64.MAX
+        if eq > 0 && eq < raw.len() {
+            let k_v: view str = raw[0..eq]
+            let v_v: view str = raw[(eq + 1)..raw.len()]
+            out.push((k_v.to_owned().trim(), v_v.to_owned()))
+        }
+    }
+    out
+}
+
 pub struct McpServerOpts {
     pub cdp_url: Option<str> = .None
     pub auto_start: bool = false
     pub profile: str = "default"
     pub headed: bool = false
+    pub engine: str = "chrome"
 }
 
 pub fn mcp_tools_array_json() -> str {
@@ -103,6 +157,11 @@ pub fn mcp_tools_array_json() -> str {
         "{\"name\":\"vein_tab_switch\",\"description\":\"Switch the session to another open Chrome tab by ID or prefix.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"tab_id\":{\"type\":\"string\"}},\"required\":[\"tab_id\"]}}",
         "{\"name\":\"vein_tab_close\",\"description\":\"Close an open Chrome tab by ID or prefix.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"tab_id\":{\"type\":\"string\"}},\"required\":[\"tab_id\"]}}",
         "{\"name\":\"vein_webmcp\",\"description\":\"List WebMCP tools detected on the active page in a session.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"}}}}",
+        "{\"name\":\"vein_apis\",\"description\":\"List hidden JSON/XHR/fetch API endpoints discovered while browsing the active page.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"}}}}",
+        "{\"name\":\"vein_api_call\",\"description\":\"Execute an HTTP API request inside the authenticated Chrome session with policy gating and fenced output.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"method\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"body_json\":{\"type\":\"string\"},\"approved\":{\"type\":\"boolean\"}},\"required\":[\"url\"]}}",
+        "{\"name\":\"vein_compile\",\"description\":\"Compile a recorded session into a deterministic 0-LLM-call replayable playbook JSON (supports params as ['key=literal']).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"params\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}}",
+        "{\"name\":\"vein_run_playbook\",\"description\":\"Run a compiled playbook deterministically with 0 LLM calls, returning needs_ai_fallback and live page map if the UI changed.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"playbook_json\":{\"type\":\"string\"},\"vars\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"allow_private_ips\":{\"type\":\"boolean\"},\"approved\":{\"type\":\"boolean\"}}}}",
+        "{\"name\":\"vein_handoff\",\"description\":\"Take-the-Wheel human handoff: mode='start' opens visible Chrome on the same profile for 2FA/login; mode='resume' re-attaches and captures the logged-in page.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"start\",\"resume\"]},\"reason\":{\"type\":\"string\"},\"return_to_headless\":{\"type\":\"boolean\"}}}}",
         "{\"name\":\"vein_replay\",\"description\":\"Inspect recorded steps and snapshots from the SQLite flight recorder.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"step\":{\"type\":\"integer\"}}}}",
         "{\"name\":\"vein_policy\",\"description\":\"View or update safety policy rules (read-only, approval gate, private IP block, domain allow/block lists).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"read_only\":{\"type\":\"boolean\"},\"require_approval_for_high_risk\":{\"type\":\"boolean\"},\"block_private_ips\":{\"type\":\"boolean\"},\"allowed_domains\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"blocked_domains\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}}",
     ]
@@ -170,7 +229,7 @@ priv fn maybe_autostart_for_mcp(
     if !opts.auto_start {
         return .Ok(.None)
     }
-    let need_chrome = if name == "vein_wait" || name == "vein_scroll" || name == "vein_screenshot" || name == "vein_tabs" || name == "vein_tab_new" || name == "vein_tab_switch" || name == "vein_tab_close" {
+    let need_chrome = if name == "vein_wait" || name == "vein_scroll" || name == "vein_screenshot" || name == "vein_tabs" || name == "vein_tab_new" || name == "vein_tab_switch" || name == "vein_tab_close" || name == "vein_api_call" {
         true
     } else if name == "vein_open" {
         let args = std.json.decode<McpOpenArgs>(args_json) ?? McpOpenArgs {}
@@ -185,7 +244,7 @@ priv fn maybe_autostart_for_mcp(
     if !need_chrome {
         return .Ok(.None)
     }
-    match (try resolve_or_autostart_cdp_profile(.None, opts.profile, opts.headed)) {
+    match (try resolve_or_autostart_cdp_engine(.None, opts.engine, opts.profile, opts.headed)) {
         .Ok(url) => .Ok(.Some(url))
         .Err(e) => .Err(e.message)
     }
@@ -208,6 +267,7 @@ pub fn handle_mcp_tool_warm(
             auto_start: opts.auto_start,
             profile: opts.profile.clone(),
             headed: opts.headed,
+            engine: opts.engine.clone(),
         }
         let (res, next_warm) = open_url_warm(args.session_id, args.url, args.lane, open_opts, args.allow_private_ips, args.include_text, move warm_cdp)
         return (mcp_text_result(render_action_result(res, true), !res.ok), move next_warm)
@@ -315,6 +375,78 @@ pub fn handle_mcp_tool_warm(
             return (mcp_text_result("no active page in session '${args.session_id}'", true), move warm_cdp)
         }
         return (mcp_text_result(std.json.encode<Vec<WebMcpTool>>(snap.webmcp_tools), false), move warm_cdp)
+    }
+    if name == "vein_apis" {
+        let args = std.json.decode<McpApisArgs>(args_json) ?? McpApisArgs {}
+        let snap_opt: Option<PageSnapshot> = match (try latest_snapshot(args.session_id)) { .Ok(o) => o, .Err(_) => .None }
+        let .Some(snap) = snap_opt else {
+            return (mcp_text_result("no active page in session '${args.session_id}'", true), move warm_cdp)
+        }
+        return (mcp_text_result(std.json.encode<Vec<ApiEndpoint>>(snap.discovered_apis), false), move warm_cdp)
+    }
+    if name == "vein_api_call" {
+        let args = std.json.decode<McpApiCallArgs>(args_json) ?? McpApiCallArgs {}
+        if args.url.is_empty() {
+            return (mcp_text_result("missing required argument: url", true), move warm_cdp)
+        }
+        let method = if args.method.trim().is_empty() { "GET" } else { args.method.clone() }
+        let (res, next_warm) = api_call_warm(args.session_id, method, args.url, args.body_json, args.approved, eff_cdp, move warm_cdp)
+        return (mcp_text_result(render_api_call_result(res), !res.ok), move next_warm)
+    }
+    if name == "vein_compile" {
+        let args = std.json.decode<McpCompileArgs>(args_json) ?? McpCompileArgs {}
+        let steps: Vec<StepRecord> = match (try list_steps(args.session_id)) { .Ok(s) => s, .Err(_) => [] }
+        if steps.len() == 0 {
+            return (mcp_text_result("no steps recorded in session '${args.session_id}'", true), move warm_cdp)
+        }
+        let bindings = parse_kv_pairs(args.params.view_of())
+        let pb = compile_steps_to_playbook(args.session_id, args.name, steps.view_of(), bindings.view_of(), now_millis())
+        let pb_json = std.json.encode<Playbook>(pb)
+        if !args.path.is_empty() {
+            match (try std.sys.write_text(args.path, pb_json)) {
+                .Ok(_) => ()
+                .Err(io_err) => return (mcp_text_result("failed to write playbook to '${args.path}': ${io_err.path}", true), move warm_cdp)
+            }
+        }
+        return (mcp_text_result(pb_json, false), move warm_cdp)
+    }
+    if name == "vein_run_playbook" {
+        let args = std.json.decode<McpRunPlaybookArgs>(args_json) ?? McpRunPlaybookArgs {}
+        let raw_json = if !args.playbook_json.trim().is_empty() {
+            args.playbook_json.clone()
+        } else if !args.path.is_empty() {
+            let txt_opt: Option<str> = try std.sys.Fs.read_text(args.path)
+            match txt_opt {
+                .Some(t) => t
+                .None => return (mcp_text_result("failed to read playbook file '${args.path}'", true), move warm_cdp)
+            }
+        } else {
+            return (mcp_text_result("provide either path or playbook_json", true), move warm_cdp)
+        }
+        let pb_opt: Option<Playbook> = try std.json.decode<Playbook>(raw_json)
+        let .Some(pb) = pb_opt else {
+            return (mcp_text_result("invalid playbook JSON", true), move warm_cdp)
+        }
+        let vars = parse_kv_pairs(args.vars.view_of())
+        let open_opts = OpenCdpOpts {
+            cdp_url: eff_cdp.clone(),
+            auto_start: opts.auto_start,
+            profile: opts.profile.clone(),
+            headed: opts.headed,
+            engine: opts.engine.clone(),
+        }
+        let (run_res, next_warm) = run_playbook_warm(args.session_id, pb, vars.view_of(), open_opts, args.allow_private_ips, args.approved, move warm_cdp)
+        return (mcp_text_result(render_playbook_run_result(run_res), !run_res.ok), move next_warm)
+    }
+    if name == "vein_handoff" {
+        let args = std.json.decode<McpHandoffArgs>(args_json) ?? McpHandoffArgs {}
+        let mode = ascii_lower(args.mode.trim())
+        if mode == "resume" {
+            let (res, next_warm) = handoff_resume_warm(args.session_id, opts.profile, args.return_to_headless, opts.cdp_url, move warm_cdp)
+            return (mcp_text_result(render_action_result(res, true), !res.ok), move next_warm)
+        }
+        let (res, next_warm) = handoff_start_warm(args.session_id, opts.profile, args.reason, opts.cdp_url, move warm_cdp)
+        return (mcp_text_result(render_action_result(res, false), !res.ok), move next_warm)
     }
     if name == "vein_replay" {
         let args = std.json.decode<McpReplayArgs>(args_json) ?? McpReplayArgs {}
