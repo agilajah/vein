@@ -165,6 +165,10 @@ test "xy, oopif, objectId, contenteditable, and iframe helpers work" {
     assert insp.contains("contenteditable")
     assert insp.contains("cross_origin_iframes")
     assert insp.contains("path::")
+    assert insp.contains("removeAttribute('data-vein-idx')")
+    assert insp.contains("data-test")
+    assert insp.contains("#mw-content-text")
+    assert insp.contains(".slice(0, 12000)")
 
     let prep = cdp_prepare_input_js("click", "path::frame:#f1 >> #btn")
     assert prep.contains("resolveSelWithOffset")

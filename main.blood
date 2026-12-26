@@ -28,6 +28,10 @@ priv struct CliOpts {
     errors_only: bool = false
     marks: bool = false
     block_media: bool = false
+    all_tools: bool = false
+    offset: u64 = 0u64
+    max_chars: u64 = 6000u64
+    role_filter: str = ""
     params: Vec<str> = []
     vars: Vec<str> = []
     positionals: Vec<str> = []
@@ -152,6 +156,24 @@ priv fn parse_cli_opts(args: [str], start: u64) -> CliOpts {
         } else if a == "--block-media" {
             opts.block_media = true
             i += 1
+        } else if a == "--all-tools" {
+            opts.all_tools = true
+            i += 1
+        } else if a == "--offset" && i + 1 < args.len() {
+            let o_opt: Option<u64> = try std.num.parse_u64(args[i + 1])
+            if o_opt is .Some(ov) {
+                opts.offset = ov
+            }
+            i += 2
+        } else if a == "--max-chars" && i + 1 < args.len() {
+            let m_opt: Option<u64> = try std.num.parse_u64(args[i + 1])
+            if m_opt is .Some(mv) {
+                opts.max_chars = mv
+            }
+            i += 2
+        } else if a == "--role" && i + 1 < args.len() {
+            opts.role_filter = args[i + 1].clone()
+            i += 2
         } else if a == "--headed" {
             opts.headed = true
             i += 1
@@ -189,11 +211,14 @@ priv fn println_out(s: str) needs { std.sys.Stdio } {
 
 priv fn print_help() needs { std.sys.Stdio } {
     println_out("""
-    vein 0.3.0 — hybrid agentic browser engine
+    vein 0.4.0 — hybrid agentic browser engine
 
     Usage:
       vein open <url> [--session ID] [--profile NAME] [--lane auto|fast|chrome] [--block-media] [--cdp URL] [--allow-private] [--text] [--json] [--db PATH]
       vein map [--session ID] [--text] [--json] [--db PATH]
+      vein read [--offset N] [--max-chars N] [--session ID] [--db PATH]
+      vein find <query> [--role ROLE] [--session ID] [--db PATH]
+      vein do <json_steps> [--approve] [--session ID] [--profile NAME] [--cdp URL] [--json] [--db PATH]
       vein diff [--session ID] [--json] [--db PATH]
       vein back | forward | reload [--session ID] [--profile NAME] [--engine E] [--cdp URL] [--json] [--db PATH]
       vein click <@eN> | --xy X,Y [--session ID] [--profile NAME] [--engine E] [--approve] [--cdp URL] [--json] [--db PATH]
@@ -223,7 +248,7 @@ priv fn print_help() needs { std.sys.Stdio } {
       vein doctor [--json] [--db PATH]
       vein chrome start|stop [--profile NAME] [--port N] [--headed]
       vein engine start|stop [--engine chrome|lightpanda|blood-browser] [--profile NAME] [--port N] [--headed]
-      vein mcp [--engine chrome|lightpanda|blood-browser] [--profile NAME] [--block-media] [--cdp URL] [--headed]
+      vein mcp [--engine chrome|lightpanda|blood-browser] [--profile NAME] [--block-media] [--all-tools] [--cdp URL] [--headed]
       vein help | --version
     """)
 }
@@ -236,7 +261,7 @@ pub fn main() -> u8 {
             return 0u8
         }
         if args[0] == "--version" || args[0] == "-V" {
-            println_out("vein 0.3.0")
+            println_out("vein 0.4.0")
             return 0u8
         }
         let cmd = args[0]
@@ -253,9 +278,9 @@ pub fn main() -> u8 {
                 let c_json = if chrome_bin.is_empty() { "null" } else { "\"${escape_json_str(chrome_bin)}\"" }
                 let l_json = if lp_bin.is_empty() { "null" } else { "\"${escape_json_str(lp_bin)}\"" }
                 let b_json = if bb_bin.is_empty() { "null" } else { "\"${escape_json_str(bb_bin)}\"" }
-                println_out("{\"version\":\"0.3.0\",\"db_path\":\"${escape_json_str(db_path)}\",\"engines\":{\"chrome\":$c_json,\"lightpanda\":$l_json,\"blood_browser\":$b_json}}")
+                println_out("{\"version\":\"0.4.0\",\"db_path\":\"${escape_json_str(db_path)}\",\"engines\":{\"chrome\":$c_json,\"lightpanda\":$l_json,\"blood_browser\":$b_json}}")
             } else {
-                println_out("vein 0.3.0 doctor")
+                println_out("vein 0.4.0 doctor")
                 println_out("  db:            $db_path")
                 let c_disp = if chrome_bin.is_empty() { "(not found)" } else { chrome_bin }
                 let l_disp = if lp_bin.is_empty() { "(not found — optional)" } else { lp_bin }
@@ -378,6 +403,7 @@ pub fn main() -> u8 {
                         headed: opts.headed,
                         engine: engine,
                         block_media: opts.block_media,
+                        all_tools: opts.all_tools,
                     }
                     return run_mcp_stdio(mcp_opts)
                 }
@@ -625,6 +651,56 @@ pub fn main() -> u8 {
                         println_out(render_snapshot_map(snap, opts.include_text))
                     }
                     return 0u8
+                }
+                if cmd == "read" {
+                    let snap_opt = latest_snapshot(opts.session)?
+                    let .Some(snap) = snap_opt else {
+                        std.sys.Stdio.eprintln("no active page in session '${opts.session}'")
+                        return 1u8
+                    }
+                    println_out(render_snapshot_read(snap, opts.offset, opts.max_chars))
+                    return 0u8
+                }
+                if cmd == "find" {
+                    let q = if opts.positionals.len() > 0 { opts.positionals[0].clone() } else { "" }
+                    if q.is_empty() && opts.role_filter.is_empty() {
+                        std.sys.Stdio.eprintln("usage: vein find <query> [--role ROLE]")
+                        return 2u8
+                    }
+                    let snap_opt = latest_snapshot(opts.session)?
+                    let .Some(snap) = snap_opt else {
+                        std.sys.Stdio.eprintln("no active page in session '${opts.session}'")
+                        return 1u8
+                    }
+                    println_out(render_snapshot_find(snap, q, opts.role_filter))
+                    return 0u8
+                }
+                if cmd == "do" {
+                    if opts.positionals.len() == 0 {
+                        std.sys.Stdio.eprintln("usage: vein do <json_steps> [--approve]")
+                        return 2u8
+                    }
+                    let steps_opt: Option<Vec<BatchActionStep>> = try std.json.decode<Vec<BatchActionStep>>(opts.positionals[0])
+                    let .Some(steps_vec) = steps_opt else {
+                        std.sys.Stdio.eprintln("vein: invalid JSON steps array")
+                        return 2u8
+                    }
+                    let eff_cdp: Option<str> = if opts.cdp.is_none() {
+                        match (try resolve_or_autostart_cdp_engine(.None, engine, profile, opts.headed)) {
+                            .Ok(u) => .Some(u)
+                            .Err(_) => .None
+                        }
+                    } else {
+                        opts.cdp
+                    }
+                    let (res, warm) = perform_batch_warm(opts.session, steps_vec.view_of(), opts.approve, eff_cdp, .None)
+                    close_optional_cdp(move warm)
+                    if opts.json_out {
+                        println_out(std.json.encode<ActionResult>(res))
+                    } else {
+                        println_out(render_action_result(res, false))
+                    }
+                    return if res.ok { 0u8 } else { 1u8 }
                 }
                 if cmd == "diff" {
                     let step_opt = latest_step(opts.session)?

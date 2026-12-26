@@ -187,6 +187,20 @@ priv fn cdp_drag_with_retry(
     }
 }
 
+priv fn cdp_recover_fresh_tab(
+    cdp_base: str,
+    stuck_tab_id: str,
+) -> Result<CdpSession, CdpError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let nt = match (try cdp_tab_new(cdp_base, "about:blank")) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    if !stuck_tab_id.is_empty() && stuck_tab_id != nt.id {
+        let _ = try cdp_tab_close(cdp_base, stuck_tab_id)
+    }
+    try cdp_session_connect_tab(cdp_base, .Some(nt.id))
+}
+
 priv fn cdp_open_with_retry(
     cdp_base: str,
     preferred_tab_id: Option<str>,
@@ -195,21 +209,45 @@ priv fn cdp_open_with_retry(
     ts: i64,
     move existing: Option<CdpSession>,
 ) -> (Result<PageSnapshot, CdpError>, Option<CdpSession>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
-    let (conn_res, was_reused) = take_or_connect_cdp(cdp_base, preferred_tab_id, move existing)
+    let (conn_res, _) = take_or_connect_cdp(cdp_base, preferred_tab_id, move existing)
     match move conn_res {
-        .Err(ce) => (.Err(ce), .None)
+        .Err(_) => {
+            let stuck_id = match preferred_tab_id {
+                .Some(pid) => pid.clone()
+                .None => {
+                    let tabs_opt: Option<Vec<TabInfo>> = try cdp_list_tabs(cdp_base)
+                    match tabs_opt {
+                        .Some(ts_list) => if ts_list.len() > 0 { ts_list[0].id.clone() } else { "" }
+                        .None => ""
+                    }
+                }
+            }
+            match cdp_recover_fresh_tab(cdp_base, stuck_id) {
+                .Err(re) => (.Err(re), .None)
+                .Ok(cdp_r) => {
+                    if block_media {
+                        cdp_session_set_block_media(mut cdp_r, true)
+                    }
+                    match (try cdp_session_open_and_snapshot(mut cdp_r, url, ts)) {
+                        .Ok(sr) => (.Ok(move sr), .Some(move cdp_r))
+                        .Err(er) => {
+                            cdp_session_close(move cdp_r)
+                            (.Err(er), .None)
+                        }
+                    }
+                }
+            }
+        }
         .Ok(cdp) => {
+            let dead_tid = cdp.tab_id.clone()
             if block_media {
                 cdp_session_set_block_media(mut cdp, true)
             }
             match (try cdp_session_open_and_snapshot(mut cdp, url, ts)) {
                 .Ok(s) => (.Ok(move s), .Some(move cdp))
-                .Err(e) => {
+                .Err(_) => {
                     cdp_session_close(move cdp)
-                    if !was_reused {
-                        return (.Err(e), .None)
-                    }
-                    match (try cdp_session_connect_tab(cdp_base, preferred_tab_id)) {
+                    match cdp_recover_fresh_tab(cdp_base, dead_tid) {
                         .Err(ce2) => (.Err(ce2), .None)
                         .Ok(cdp2) => {
                             if block_media {
@@ -228,6 +266,22 @@ priv fn cdp_open_with_retry(
             }
         }
     }
+}
+
+priv fn ensure_chrome_hydrated_from_fast(
+    cdp_base: str,
+    pref_tab: Option<str>,
+    prev_opt: Option<PageSnapshot>,
+    ts: i64,
+    move warm_cdp: Option<CdpSession>,
+) -> Option<CdpSession> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    if prev_opt is .Some(prev) {
+        if prev.lane == "fast" && !prev.url.is_empty() {
+            let (_, next_warm) = cdp_open_with_retry(cdp_base, pref_tab, prev.url, false, ts, move warm_cdp)
+            return move next_warm
+        }
+    }
+    move warm_cdp
 }
 
 priv fn cdp_action_with_retry(
@@ -319,6 +373,83 @@ priv fn session_preferred_tab(session_id: str) -> Option<str> needs { sql.Db } {
     }
 }
 
+@derive(std.Json)
+pub struct BatchActionStep {
+    pub action: str = ""
+    pub target: str = ""
+    pub value: str = ""
+    pub approved: bool = false
+    pub timeout_ms: u64 = 5_000u64
+}
+
+pub fn resolve_target_ref(snap: PageSnapshot, target: str) -> str {
+    if target.starts_with("text:") {
+        let rest_v: view str = target[5..target.len()]
+        let needle = ascii_lower(rest_v.to_owned().trim())
+        if needle.is_empty() {
+            return target.clone()
+        }
+        for el in snap.elements {
+            if ascii_lower(el.name.trim()) == needle {
+                return el.ref_id.clone()
+            }
+        }
+        for el in snap.elements {
+            if ascii_lower(el.name).contains(needle) {
+                return el.ref_id.clone()
+            }
+        }
+        return target.clone()
+    }
+    if target.starts_with("role:") {
+        let rest_v: view str = target[5..target.len()]
+        let rest = rest_v.to_owned()
+        let sep = rest.find(":") ?? rest.len()
+        let role_v: view str = rest[0..sep]
+        let want_role = ascii_lower(role_v.to_owned().trim())
+        let want_name = if sep < rest.len() {
+            let nv: view str = rest[(sep + 1)..rest.len()]
+            ascii_lower(nv.to_owned().trim())
+        } else {
+            ""
+        }
+        if want_role.is_empty() {
+            return target.clone()
+        }
+        for el in snap.elements {
+            if ascii_lower(el.role) == want_role && (want_name.is_empty() || ascii_lower(el.name.trim()) == want_name) {
+                return el.ref_id.clone()
+            }
+        }
+        if !want_name.is_empty() {
+            for el in snap.elements {
+                if ascii_lower(el.role) == want_role && ascii_lower(el.name).contains(want_name) {
+                    return el.ref_id.clone()
+                }
+            }
+        }
+        return target.clone()
+    }
+    target.clone()
+}
+
+pub fn compute_text_delta_snippet(prev_text: str, next_text: str, max_bytes: u64) -> str {
+    if next_text.is_empty() || prev_text == next_text {
+        return ""
+    }
+    let min_len = if prev_text.len() < next_text.len() { prev_text.len() } else { next_text.len() }
+    let k: u64 = 0
+    while k < min_len && prev_text.byte(k) == next_text.byte(k) {
+        k += 1
+    }
+    let raw_start = if k > 32 { k - 32 } else { 0 }
+    let start = next_text.floor_char_boundary(raw_start)
+    let raw_end = if start + max_bytes < next_text.len() { start + max_bytes } else { next_text.len() }
+    let end = next_text.floor_char_boundary(raw_end)
+    let v: view str = next_text[start..end]
+    v.to_owned().trim()
+}
+
 priv fn finalize_step(
     session_id: str,
     action_kind: str,
@@ -332,15 +463,23 @@ priv fn finalize_step(
     move snap: PageSnapshot,
 ) -> ActionResult needs { sql.Db, std.sys.Clock, std.sys.Random } {
     let diff_opt: Option<PageDiff> = .None
+    let rendered_diff = ""
     if prev_opt is .Some(prev) {
         stabilize_against_prev(prev, mut snap)
         diff_opt = try compute_diff(prev, snap.clone())
+        if diff_opt is .Some(d) {
+            rendered_diff = render_diff_text(d)
+            if d.url_changed && !snap.text_excerpt.is_empty() {
+                rendered_diff.push("\nNEW PAGE EXCERPT:\n${fence_untrusted_text(truncate_utf8(snap.text_excerpt, 800))}")
+            } else if !d.url_changed && snap.text_excerpt != prev.text_excerpt {
+                let delta = compute_text_delta_snippet(prev.text_excerpt, snap.text_excerpt, 280)
+                if !delta.is_empty() {
+                    rendered_diff.push("\nTEXT UPDATED:\n${fence_untrusted_text(delta)}")
+                }
+            }
+        }
     }
     let seq = record_step(session_id, action_kind, target, value, snap.clone(), diff_opt.clone(), risk, approved) ?? 0
-    let rendered_diff = match diff_opt {
-        .Some(d) => render_diff_text(d)
-        .None => ""
-    }
     let rendered_map = render_snapshot_map(snap, include_map)
     ActionResult {
         ok: true,
@@ -546,7 +685,8 @@ priv fn perform_action_warm_impl(
         selector = t.name.clone()
         risk = if t.consequential { "high" } else { "safe" }
     } else if !target.is_empty() {
-        el_opt = find_element_by_ref(prev, target)
+        let resolved_target = resolve_target_ref(prev, target)
+        el_opt = find_element_by_ref(prev, resolved_target)
         let .Some(el) = el_opt else {
             return (error_result(ErrorSpec { session_id: session_id.clone(), status: "error", message: "element ref '$target' not found on current page", risk: "safe" }), move warm_cdp)
         }
@@ -610,7 +750,8 @@ priv fn perform_action_warm_impl(
     } else {
         match cdp_url_opt {
             .Some(cdp_base) => {
-                let (r, w) = cdp_action_with_retry(cdp_base, pref_tab, act, selector, value, download_dir, ts, move warm_cdp)
+                let hydrated = ensure_chrome_hydrated_from_fast(cdp_base, pref_tab.clone(), .Some(prev.clone()), ts, move warm_cdp)
+                let (r, w) = cdp_action_with_retry(cdp_base, pref_tab, act, selector, value, download_dir, ts, move hydrated)
                 match move r {
                     .Ok(pair) => {
                         let (out_txt, s) = move pair
@@ -708,7 +849,8 @@ pub fn upload_files_warm(
     }
     let pref_tab = session_preferred_tab(session_id)
     let ts = now_millis()
-    let (up_res, next_warm) = cdp_upload_with_retry(cdp_base, pref_tab, el.selector, abs_paths.view_of(), ts, move warm_cdp)
+    let hydrated = ensure_chrome_hydrated_from_fast(cdp_base, pref_tab.clone(), .Some(prev.clone()), ts, move warm_cdp)
+    let (up_res, next_warm) = cdp_upload_with_retry(cdp_base, pref_tab, el.selector, abs_paths.view_of(), ts, move hydrated)
     let (msg, next_snap) = match move up_res {
         .Ok(pair) => move pair
         .Err(e) => return (error_result(ErrorSpec { session_id: session_id.clone(), status: "error", message: e.message, risk: el.risk }), move next_warm)
@@ -786,7 +928,8 @@ pub fn drag_warm(
     }
     let pref_tab = session_preferred_tab(session_id)
     let ts = now_millis()
-    let (dr_res, next_warm) = cdp_drag_with_retry(cdp_base, pref_tab, from_sel, to_sel, ts, move warm_cdp)
+    let hydrated = ensure_chrome_hydrated_from_fast(cdp_base, pref_tab.clone(), .Some(prev.clone()), ts, move warm_cdp)
+    let (dr_res, next_warm) = cdp_drag_with_retry(cdp_base, pref_tab, from_sel, to_sel, ts, move hydrated)
     let (msg, next_snap) = match move dr_res {
         .Ok(pair) => move pair
         .Err(e) => return (error_result(ErrorSpec { session_id: session_id.clone(), status: "error", message: e.message, risk: risk }), move next_warm)
@@ -824,7 +967,8 @@ pub fn wait_for_warm(
     }
     let pref_tab = session_preferred_tab(session_id)
     let ts = now_millis()
-    let (wait_res, next_warm) = cdp_wait_with_retry(cdp_base, pref_tab, target, timeout_ms, ts, move warm_cdp)
+    let hydrated = ensure_chrome_hydrated_from_fast(cdp_base, pref_tab.clone(), prev_opt.clone(), ts, move warm_cdp)
+    let (wait_res, next_warm) = cdp_wait_with_retry(cdp_base, pref_tab, target, timeout_ms, ts, move hydrated)
     let snap = match move wait_res {
         .Ok(s) => move s
         .Err(e) => return (error_result(ErrorSpec { session_id: session_id.clone(), status: "error", message: e.message, risk: "safe" }), move next_warm)
@@ -962,9 +1106,9 @@ pub fn screenshot_with_marks_warm(
     let .Some(cdp_base) = cdp_url_opt else {
         return (.Err("screenshot requires --cdp URL (live Chrome lane)"), move warm_cdp)
     }
+    let snap_opt: Option<PageSnapshot> = match (try latest_snapshot(session_id)) { .Ok(o) => o, .Err(_) => .None }
     let elements: Vec<ElementRef> = if marks {
-        let snap_opt: Option<PageSnapshot> = match (try latest_snapshot(session_id)) { .Ok(o) => o, .Err(_) => .None }
-        match snap_opt {
+        match snap_opt.clone() {
             .Some(s) => s.elements
             .None => []
         }
@@ -972,7 +1116,8 @@ pub fn screenshot_with_marks_warm(
         []
     }
     let pref_tab = session_preferred_tab(session_id)
-    let (conn_res, was_reused) = take_or_connect_cdp(cdp_base, pref_tab, move warm_cdp)
+    let hydrated = ensure_chrome_hydrated_from_fast(cdp_base, pref_tab.clone(), snap_opt, now_millis(), move warm_cdp)
+    let (conn_res, was_reused) = take_or_connect_cdp(cdp_base, pref_tab, move hydrated)
     match move conn_res {
         .Err(ce) => (.Err(ce.message), .None)
         .Ok(cdp) => {
@@ -1100,6 +1245,111 @@ pub fn cookies_import_warm(
             (.Err(e.message), .None)
         }
     }
+}
+
+pub fn perform_batch_warm(
+    session_id: str,
+    steps: [BatchActionStep],
+    batch_approved: bool,
+    cdp_url_opt: Option<str>,
+    move warm_cdp: Option<CdpSession>,
+) -> (ActionResult, Option<CdpSession>) needs { sql.Db, http.Client, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup } {
+    if steps.len() == 0 {
+        return (error_result(ErrorSpec { session_id: session_id.clone(), status: "error", message: "batch requires at least one step", risk: "safe" }), move warm_cdp)
+    }
+    let start_url = match (try latest_snapshot(session_id)) {
+        .Ok(o) => match o {
+            .Some(s) => s.url
+            .None => ""
+        }
+        .Err(_) => ""
+    }
+    let log_lines: Vec<str> = []
+    let cur_warm = move warm_cdp
+    let last_res_opt: Option<ActionResult> = .None
+    let navigated = false
+
+    for i in 0..steps.len() {
+        let step = steps[i]
+        let idx = i + 1
+        let eff_approved = step.approved || batch_approved
+        let act = ascii_lower(step.action.trim())
+        let (r, nw) = if act == "wait" {
+            let tms = if step.timeout_ms == 0 { 5_000u64 } else { step.timeout_ms }
+            wait_for_warm(session_id, step.target, tms, cdp_url_opt, move cur_warm)
+        } else if act == "back" || act == "forward" || act == "reload" {
+            navigate_warm(session_id, act, cdp_url_opt, move cur_warm)
+        } else if act == "scroll" {
+            let dir = if step.target.is_empty() { "down" } else { step.target.clone() }
+            let val = if step.value.is_empty() { "600" } else { step.value.clone() }
+            perform_action_warm(session_id, "scroll", dir, val, eff_approved, cdp_url_opt, move cur_warm)
+        } else if act == "click" || act == "hover" || act == "type" || act == "press" || act == "select" || act == "webmcp" {
+            perform_action_warm(session_id, act, step.target, step.value, eff_approved, cdp_url_opt, move cur_warm)
+        } else {
+            (error_result(ErrorSpec { session_id: session_id.clone(), status: "error", message: "unsupported batch action '$act'", risk: "safe" }), move cur_warm)
+        }
+        cur_warm = move nw
+        log_lines.push("  #$idx $act ${step.target} -> ${r.status}")
+        if !r.ok {
+            let prev_diff = match last_res_opt {
+                .Some(lr) => lr.rendered_diff
+                .None => ""
+            }
+            let msg = "batch stopped at step #$idx/${steps.len()}: ${r.message}\n${std.text.join(log_lines, "\n")}"
+            return (ActionResult {
+                ok: false,
+                status: r.status,
+                message: msg,
+                session_id: session_id.clone(),
+                step_seq: r.step_seq,
+                url: r.url,
+                title: r.title,
+                lane: r.lane,
+                risk: r.risk,
+                warnings: r.warnings,
+                rendered_map: r.rendered_map,
+                rendered_diff: prev_diff,
+                webmcp_count: r.webmcp_count,
+            }, move cur_warm)
+        }
+        if !start_url.is_empty() && !r.url.is_empty() && r.url != start_url {
+            navigated = true
+        }
+        last_res_opt = .Some(r)
+    }
+
+    let .Some(last) = last_res_opt else {
+        return (error_result(ErrorSpec { session_id: session_id.clone(), status: "error", message: "batch produced no result", risk: "safe" }), move cur_warm)
+    }
+    let parts: Vec<str> = []
+    parts.push(std.text.join(log_lines, "\n"))
+    if navigated {
+        parts.push("NAVIGATED: $start_url -> ${last.url}")
+        let snap_opt: Option<PageSnapshot> = match (try latest_snapshot(session_id)) { .Ok(o) => o, .Err(_) => .None }
+        if snap_opt is .Some(snap) {
+            parts.push(render_snapshot_compact(snap, false, 45, 800))
+        } else if !last.rendered_diff.is_empty() {
+            parts.push(last.rendered_diff.clone())
+        }
+    } else if !last.rendered_diff.is_empty() {
+        parts.push(last.rendered_diff.clone())
+    }
+    let combined_diff = std.text.join(parts, "\n")
+    (ActionResult {
+        ok: true,
+        status: "ok",
+        message: "batch ${steps.len()}/${steps.len()} steps completed -> ${last.url}",
+        session_id: session_id.clone(),
+        step_seq: last.step_seq,
+        url: last.url,
+        title: last.title,
+        lane: last.lane,
+        risk: last.risk,
+        warnings: last.warnings,
+        rendered_map: last.rendered_map,
+        rendered_diff: combined_diff,
+        webmcp_count: last.webmcp_count,
+    }, move cur_warm)
 }
 
 pub fn render_action_result(res: ActionResult, include_map: bool) -> str {

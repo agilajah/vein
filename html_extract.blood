@@ -491,6 +491,7 @@ pub fn extract_snapshot(url: str, html: str, lane: str, now_ms: i64) -> PageSnap
     let i: u64 = 0
     let title_buf = std.bytes.Bytes.new()
     let visible_buf = std.bytes.Bytes.new()
+    let main_buf = std.bytes.Bytes.new()
     let hidden_buf = std.bytes.Bytes.new()
     let noscript_buf = std.bytes.Bytes.new()
     let raw_block_buf = std.bytes.Bytes.new()
@@ -502,6 +503,10 @@ pub fn extract_snapshot(url: str, html: str, lane: str, now_ms: i64) -> PageSnap
     let in_noscript = false
     let hidden_depth: u64 = 0
     let hidden_stack: Vec<str> = []
+    let main_depth: u64 = 0
+    let main_stack: Vec<str> = []
+    let nav_depth: u64 = 0
+    let nav_stack: Vec<str> = []
     let saw_script = false
     let saw_spa_root = false
     let stripped_hidden_count: u64 = 0
@@ -595,6 +600,20 @@ pub fn extract_snapshot(url: str, html: str, lane: str, now_ms: i64) -> PageSnap
                         hidden_depth -= 1
                     }
                 }
+                if main_depth > 0 && main_stack.len() > 0 {
+                    let top_idx = main_stack.len() - 1
+                    if main_stack[top_idx] == tag.name {
+                        main_stack.truncate(top_idx)
+                        main_depth -= 1
+                    }
+                }
+                if nav_depth > 0 && nav_stack.len() > 0 {
+                    let top_idx = nav_stack.len() - 1
+                    if nav_stack[top_idx] == tag.name {
+                        nav_stack.truncate(top_idx)
+                        nav_depth -= 1
+                    }
+                }
 
                 if open_stack.len() > 0 {
                     let found_idx: Option<u64> = .None
@@ -615,7 +634,7 @@ pub fn extract_snapshot(url: str, html: str, lane: str, now_ms: i64) -> PageSnap
                         } else {
                             truncate_utf8(txt, 120)
                         }
-                        if !finished.el.hidden {
+                        if !finished.el.hidden && elements.len() < 250 {
                             let ref_num = elements.len() + 1
                             elements.push(ElementRef {
                                 ref_id: "@e$ref_num",
@@ -703,7 +722,20 @@ pub fn extract_snapshot(url: str, html: str, lane: str, now_ms: i64) -> PageSnap
                             hidden_depth += 1
                             hidden_stack.push(tag.name.clone())
                         }
-                    } else if hidden_depth == 0 {
+                    } else {
+                        if !is_void {
+                            let id_low = ascii_lower(attr_get(tag.attrs.view_of(), "id"))
+                            let role_low = ascii_lower(attr_get(tag.attrs.view_of(), "role"))
+                            if tag.name == "main" || tag.name == "article" || id_low == "mw-content-text" || role_low == "main" {
+                                main_depth += 1
+                                main_stack.push(tag.name.clone())
+                            }
+                            if tag.name == "nav" || role_low == "navigation" {
+                                nav_depth += 1
+                                nav_stack.push(tag.name.clone())
+                            }
+                        }
+                        if hidden_depth == 0 {
                         let role = infer_role(tag.name, tag.attrs.view_of())
                         if !role.is_empty() {
                             let cur_count = (tag_counts.lookup(tag.name) ?? 0) + 1
@@ -749,9 +781,11 @@ pub fn extract_snapshot(url: str, html: str, lane: str, now_ms: i64) -> PageSnap
                                 risk: "safe",
                             }
                             if is_void {
-                                let ref_num = elements.len() + 1
-                                el.ref_id = "@e$ref_num"
-                                elements.push(move el)
+                                if elements.len() < 250 {
+                                    let ref_num = elements.len() + 1
+                                    el.ref_id = "@e$ref_num"
+                                    elements.push(move el)
+                                }
                             } else {
                                 open_stack.push(OpenInteractive {
                                     tag: tag.name.clone(),
@@ -760,10 +794,14 @@ pub fn extract_snapshot(url: str, html: str, lane: str, now_ms: i64) -> PageSnap
                                 })
                             }
                         }
+                        }
                     }
-                    if !is_void && (tag.name == "p" || tag.name == "div" || tag.name == "li" || tag.name == "h1" || tag.name == "h2" || tag.name == "h3" || tag.name == "br") {
+                    if !is_void && (tag.name == "p" || tag.name == "div" || tag.name == "li" || tag.name == "h1" || tag.name == "h2" || tag.name == "h3" || tag.name == "h4" || tag.name == "tr" || tag.name == "td" || tag.name == "th" || tag.name == "br" || tag.name == "section") {
                         if hidden_depth == 0 {
                             visible_buf.push_byte(' ')
+                            if main_depth > 0 && nav_depth == 0 {
+                                main_buf.push_byte(' ')
+                            }
                         }
                     }
                 }
@@ -787,6 +825,9 @@ pub fn extract_snapshot(url: str, html: str, lane: str, now_ms: i64) -> PageSnap
                 hidden_buf.push_byte(' ')
             } else {
                 visible_buf.push_str(chunk)
+                if main_depth > 0 && nav_depth == 0 {
+                    main_buf.push_str(chunk)
+                }
                 if open_stack.len() > 0 {
                     let top = open_stack.len() - 1
                     open_stack[top].text_buf.push_str(chunk)
@@ -798,7 +839,7 @@ pub fn extract_snapshot(url: str, html: str, lane: str, now_ms: i64) -> PageSnap
 
     // Flush any unclosed interactive tags gracefully.
     for finished in open_stack {
-        if !finished.el.hidden {
+        if !finished.el.hidden && elements.len() < 250 {
             let txt = collapse_ws(decode_html_entities(finished.text_buf.to_str() ?? ""))
             let final_name = if !finished.el.name.is_empty() {
                 finished.el.name.clone()
@@ -824,7 +865,9 @@ pub fn extract_snapshot(url: str, html: str, lane: str, now_ms: i64) -> PageSnap
 
     let title = collapse_ws(decode_html_entities(title_buf.to_str() ?? ""))
     let text_full = collapse_ws(decode_html_entities(visible_buf.to_str() ?? ""))
-    let text_excerpt = truncate_utf8(text_full, 2000)
+    let main_full = collapse_ws(decode_html_entities(main_buf.to_str() ?? ""))
+    let chosen_text = if main_full.len() >= 200 { main_full } else { text_full.clone() }
+    let text_excerpt = truncate_utf8(chosen_text, 12000)
 
     let hidden_text = collapse_ws(decode_html_entities(hidden_buf.to_str() ?? ""))
     if has_suspicious_phrase(hidden_text) {
@@ -854,8 +897,41 @@ pub fn extract_snapshot(url: str, html: str, lane: str, now_ms: i64) -> PageSnap
     }
 }
 
-pub fn render_snapshot_map(snap: PageSnapshot, include_text: bool) -> str {
-    let lines: Vec<str> = []
+priv fn format_element_line(el: ElementRef) -> str {
+    let label = if el.name.is_empty() { "(unnamed)" } else { "\"${truncate_utf8(el.name, 90)}\"" }
+    let extra = std.bytes.Bytes.new()
+    if !el.input_type.is_empty() {
+        extra.push_str(" type=${el.input_type}")
+    }
+    if !el.value.is_empty() {
+        extra.push_str(" val=\"${el.value}\"")
+    }
+    if !el.href.is_empty() {
+        extra.push_str(" -> ${truncate_utf8(el.href, 72)}")
+    }
+    if el.disabled {
+        extra.push_str(" [disabled]")
+    }
+    if el.risk == "high" || el.risk == "blocked" {
+        extra.push_str(" [risk:${el.risk}]")
+    }
+    let extra_s = extra.to_str() ?? ""
+    "  ${el.ref_id} [${el.role}] $label$extra_s"
+}
+
+priv fn is_priority_element(el: ElementRef) -> bool {
+    el.role == "textbox"
+        || el.role == "searchbox"
+        || el.role == "combobox"
+        || el.role == "button"
+        || el.role == "checkbox"
+        || el.role == "radio"
+        || el.role == "switch"
+        || el.role == "tab"
+        || el.risk == "high"
+}
+
+priv fn append_snapshot_header(snap: PageSnapshot, mut lines: Vec<str>, include_tools: bool) {
     let title_disp = if snap.title.is_empty() { "(untitled)" } else { snap.title.clone() }
     lines.push("PAGE: $title_disp")
     lines.push("URL:  ${snap.url} [lane: ${snap.lane}]")
@@ -867,54 +943,240 @@ pub fn render_snapshot_map(snap: PageSnapshot, include_text: bool) -> str {
             lines.push("WARN: $w")
         }
     }
-    if snap.webmcp_tools.len() > 0 {
-        lines.push("WEBMCP TOOLS (${snap.webmcp_tools.len()}):")
-        for t in snap.webmcp_tools {
-            let tag = if t.consequential { " [consequential]" } else if t.read_only { " [read-only]" } else { "" }
-            let desc = if t.description.is_empty() { "" } else { " — ${t.description}" }
-            lines.push("  - ${t.name}$tag$desc")
-        }
-    }
-    if snap.discovered_apis.len() > 0 {
-        lines.push("DISCOVERED APIs (${snap.discovered_apis.len()}):")
-        for api in snap.discovered_apis {
-            let req_part = if api.request_keys.len() > 0 {
-                " [req: ${std.text.join(api.request_keys.clone(), ", ")}]"
-            } else {
-                ""
+    if include_tools {
+        if snap.webmcp_tools.len() > 0 {
+            lines.push("WEBMCP TOOLS (${snap.webmcp_tools.len()}):")
+            for t in snap.webmcp_tools {
+                let tag = if t.consequential { " [consequential]" } else if t.read_only { " [read-only]" } else { "" }
+                let desc = if t.description.is_empty() { "" } else { " — ${t.description}" }
+                lines.push("  - ${t.name}$tag$desc")
             }
-            let st_part = if api.status > 0 { " -> ${api.status}" } else { "" }
-            let fmt_part = if api.is_json { " json" } else { "" }
-            let shape_part = if !api.response_shape.is_empty() { " (${api.response_shape})" } else { "" }
-            let cnt_part = if api.count > 1 { " x${api.count}" } else { "" }
-            lines.push("  - ${api.method} ${api.url}$req_part$st_part$fmt_part$shape_part$cnt_part")
+        }
+        if snap.discovered_apis.len() > 0 {
+            lines.push("DISCOVERED APIs (${snap.discovered_apis.len()}):")
+            for api in snap.discovered_apis {
+                let req_part = if api.request_keys.len() > 0 {
+                    " [req: ${std.text.join(api.request_keys.clone(), ", ")}]"
+                } else {
+                    ""
+                }
+                let st_part = if api.status > 0 { " -> ${api.status}" } else { "" }
+                let fmt_part = if api.is_json { " json" } else { "" }
+                let shape_part = if !api.response_shape.is_empty() { " (${api.response_shape})" } else { "" }
+                let cnt_part = if api.count > 1 { " x${api.count}" } else { "" }
+                lines.push("  - ${api.method} ${api.url}$req_part$st_part$fmt_part$shape_part$cnt_part")
+            }
         }
     }
+}
+
+pub fn render_snapshot_map(snap: PageSnapshot, include_text: bool) -> str {
+    let lines: Vec<str> = []
+    append_snapshot_header(snap, mut lines, true)
+    let max_render: u64 = 160
+    let rendered_count: u64 = 0
     lines.push("ELEMENTS (${snap.elements.len()}):")
     for el in snap.elements {
-        let label = if el.name.is_empty() { "(unnamed)" } else { "\"${el.name}\"" }
-        let extra = std.bytes.Bytes.new()
-        if !el.input_type.is_empty() {
-            extra.push_str(" type=${el.input_type}")
+        if rendered_count >= max_render {
+            break
         }
-        if !el.value.is_empty() {
-            extra.push_str(" val=\"${el.value}\"")
-        }
-        if !el.href.is_empty() {
-            extra.push_str(" -> ${el.href}")
-        }
-        if el.disabled {
-            extra.push_str(" [disabled]")
-        }
-        if el.risk == "high" || el.risk == "blocked" {
-            extra.push_str(" [risk:${el.risk}]")
-        }
-        let extra_s = extra.to_str() ?? ""
-        lines.push("  ${el.ref_id} [${el.role}] $label$extra_s")
+        rendered_count += 1
+        lines.push(format_element_line(el))
+    }
+    if snap.elements.len() > max_render {
+        let omitted = snap.elements.len() - max_render
+        lines.push("  ... ($omitted more elements omitted; scroll or use vein wait to focus)")
     }
     if include_text && !snap.text_excerpt.is_empty() {
         lines.push("TEXT:")
-        lines.push(fence_untrusted_text(snap.text_excerpt))
+        lines.push(fence_untrusted_text(truncate_utf8(snap.text_excerpt, 6000)))
+        if snap.text_excerpt.len() > 6000 {
+            lines.push("  (${snap.text_excerpt.len()} bytes total; call vein_read with offset=6000 for more)")
+        }
+    } else if !snap.text_excerpt.is_empty() {
+        lines.push("EXCERPT:")
+        lines.push(fence_untrusted_text(truncate_utf8(snap.text_excerpt, 500)))
     }
+    std.text.join(lines, "\n")
+}
+
+pub fn render_snapshot_compact(snap: PageSnapshot, include_text: bool, max_elements: u64, excerpt_chars: u64) -> str {
+    let lines: Vec<str> = []
+    append_snapshot_header(snap, mut lines, true)
+    let total_els = snap.elements.len()
+    let cap = if max_elements == 0 { 45u64 } else { max_elements }
+    let ex_cap = if excerpt_chars == 0 { 1200u64 } else { excerpt_chars }
+    lines.push("ELEMENTS ($total_els):")
+    if total_els <= cap {
+        for el in snap.elements {
+            lines.push(format_element_line(el))
+        }
+    } else {
+        let picked: Vec<bool> = []
+        for _ in 0..total_els {
+            picked.push(false)
+        }
+        let chosen_count: u64 = 0
+        for i in 0..total_els {
+            if chosen_count >= cap {
+                break
+            }
+            if is_priority_element(snap.elements[i]) {
+                let _ = try Vec.replace(mut picked, i, true)
+                chosen_count += 1
+            }
+        }
+        for i in 0..total_els {
+            if chosen_count >= cap {
+                break
+            }
+            if !picked[i] {
+                let _ = try Vec.replace(mut picked, i, true)
+                chosen_count += 1
+            }
+        }
+        for i in 0..total_els {
+            if picked[i] {
+                lines.push(format_element_line(snap.elements[i]))
+            }
+        }
+        if total_els > chosen_count {
+            let omitted = total_els - chosen_count
+            lines.push("  ... ($omitted more elements omitted; use vein_find(query) to search all $total_els elements)")
+        }
+    }
+    if include_text && !snap.text_excerpt.is_empty() {
+        lines.push("TEXT:")
+        lines.push(fence_untrusted_text(truncate_utf8(snap.text_excerpt, 6000)))
+        if snap.text_excerpt.len() > 6000 {
+            lines.push("  (${snap.text_excerpt.len()} bytes total; call vein_read with offset=6000 for more)")
+        }
+    } else if !snap.text_excerpt.is_empty() {
+        lines.push("EXCERPT:")
+        lines.push(fence_untrusted_text(truncate_utf8(snap.text_excerpt, ex_cap)))
+        if snap.text_excerpt.len() > ex_cap {
+            lines.push("  (${snap.text_excerpt.len()} chars total; use vein_read or vein_find to inspect more)")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+pub fn render_snapshot_read(snap: PageSnapshot, offset: u64, max_chars: u64) -> str {
+    let lines: Vec<str> = []
+    append_snapshot_header(snap, mut lines, false)
+    let limit = if max_chars == 0 {
+        6000u64
+    } else if max_chars > 12000 {
+        12000u64
+    } else {
+        max_chars
+    }
+    if snap.text_excerpt.is_empty() {
+        lines.push("TEXT: (empty)")
+        return std.text.join(lines, "\n")
+    }
+    let total = snap.text_excerpt.len()
+    if offset >= total {
+        lines.push("TEXT: (end of text; total $total bytes)")
+        return std.text.join(lines, "\n")
+    }
+    let start = snap.text_excerpt.floor_char_boundary(offset)
+    let raw_end = if start + limit < total { start + limit } else { total }
+    let end = snap.text_excerpt.floor_char_boundary(raw_end)
+    let slice_v: view str = snap.text_excerpt[start..end]
+    lines.push("TEXT ($start..$end of $total bytes):")
+    lines.push(fence_untrusted_text(slice_v.to_owned()))
+    if end < total {
+        lines.push("MORE: call vein_read with offset=$end")
+    }
+    std.text.join(lines, "\n")
+}
+
+pub fn render_snapshot_find(snap: PageSnapshot, query: str, role_filter: str) -> str {
+    let q_trim = query.trim()
+    let q_low = ascii_lower(q_trim)
+    let r_low = ascii_lower(role_filter.trim())
+    if q_low.is_empty() && r_low.is_empty() {
+        return "provide query or role to search"
+    }
+    let lines: Vec<str> = []
+    lines.push("FIND \"$q_trim\" on ${snap.url}")
+
+    let el_hits: Vec<str> = []
+    let total_el_hits: u64 = 0
+    for el in snap.elements {
+        let role_ok = r_low.is_empty() || ascii_lower(el.role) == r_low
+        let q_ok = q_low.is_empty()
+            || ascii_lower(el.name).contains(q_low)
+            || ascii_lower(el.href).contains(q_low)
+            || ascii_lower(el.value).contains(q_low)
+            || ascii_lower(el.selector).contains(q_low)
+        if role_ok && q_ok {
+            total_el_hits += 1
+            if el_hits.len() < 25 {
+                el_hits.push(format_element_line(el))
+            }
+        }
+    }
+    if el_hits.len() > 0 {
+        lines.push("ELEMENTS ($total_el_hits matched):")
+        for h in el_hits {
+            lines.push(h.clone())
+        }
+        if total_el_hits > el_hits.len() {
+            let more = total_el_hits - el_hits.len()
+            lines.push("  ... ($more more matching elements)")
+        }
+    } else {
+        lines.push("ELEMENTS: (0 matched)")
+    }
+
+    if !q_low.is_empty() && snap.discovered_apis.len() > 0 {
+        let api_hits: Vec<str> = []
+        for api in snap.discovered_apis {
+            if ascii_lower(api.url).contains(q_low) || ascii_lower(api.method).contains(q_low) || ascii_lower(api.response_shape).contains(q_low) {
+                let st_part = if api.status > 0 { " -> ${api.status}" } else { "" }
+                api_hits.push("  - ${api.method} ${api.url}$st_part")
+            }
+        }
+        if api_hits.len() > 0 {
+            lines.push("APIs (${api_hits.len()} matched):")
+            for ah in api_hits {
+                lines.push(ah.clone())
+            }
+        }
+    }
+
+    if !q_low.is_empty() && !snap.text_excerpt.is_empty() {
+        let txt = snap.text_excerpt
+        let low_txt = ascii_lower(txt)
+        let total = txt.len()
+        let snippets: Vec<str> = []
+        let pos: u64 = 0
+        while snippets.len() < 5 && pos < total {
+            let m = low_txt.find_from(q_low, pos) ?? total
+            if m >= total {
+                break
+            }
+            let raw_start = if m > 180 { m - 180 } else { 0 }
+            let raw_end = if m + q_low.len() + 180 < total { m + q_low.len() + 180 } else { total }
+            let s_idx = txt.floor_char_boundary(raw_start)
+            let e_idx = txt.floor_char_boundary(raw_end)
+            let snip_v: view str = txt[s_idx..e_idx]
+            let snip = snip_v.to_owned().trim()
+            if !snip.is_empty() {
+                snippets.push("... $snip ...")
+            }
+            let step = if q_low.len() > 200u64 { q_low.len() } else { 200u64 }
+            pos = m + step
+        }
+        if snippets.len() > 0 {
+            lines.push("TEXT (${snippets.len()} match(es)):")
+            lines.push(fence_untrusted_text(std.text.join(snippets, "\n")))
+        } else {
+            lines.push("TEXT: (0 matched)")
+        }
+    }
+
     std.text.join(lines, "\n")
 }

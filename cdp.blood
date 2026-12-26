@@ -773,7 +773,7 @@ pub fn cdp_inspector_js() -> str {
         const ti = parseFloat(cs.textIndent);
         if (!Number.isNaN(ti) && ti <= -999) return true;
         const r = el.getBoundingClientRect();
-        if (r.right < -500 || r.bottom < -500) return true;
+        if (r.right < -500 || r.bottom < -500 || (r.right <= 0 && (win.scrollX || 0) === 0)) return true;
         if (r.width <= 1 && r.height <= 1 && cs.overflow === 'hidden') return true;
         return false;
       };
@@ -790,6 +790,20 @@ pub fn cdp_inspector_js() -> str {
         if (el.id) return '#' + CSS.escape(el.id);
         const nm = el.getAttribute('name');
         if (nm) return el.tagName.toLowerCase() + '[name="' + nm.replace(/"/g, '\\\\"') + '"]';
+        for (const attr of ['data-test', 'data-testid']) {
+          const dt = el.getAttribute(attr);
+          if (dt && dt.length <= 80) {
+            const cand = '[' + attr + '="' + dt.replace(/"/g, '\\\\"') + '"]';
+            const root = el.getRootNode ? el.getRootNode() : document;
+            if (root && root.querySelectorAll) {
+              try {
+                if (root.querySelectorAll(cand).length === 1) return cand;
+              } catch (e) {}
+            } else {
+              return cand;
+            }
+          }
+        }
         const href = el.getAttribute('href');
         if (el.tagName === 'A' && href && href.length <= 80) return 'a[href="' + href.replace(/"/g, '\\\\"') + '"]';
         return el.tagName.toLowerCase() + '[data-vein-idx="' + idx + '"]';
@@ -819,6 +833,7 @@ pub fn cdp_inspector_js() -> str {
         return cs && cs.cursor === 'pointer';
       };
       const walkRoot = (root, chain) => {
+        for (const old of root.querySelectorAll('[data-vein-idx]')) old.removeAttribute('data-vein-idx');
         const seenEls = new Set();
         const addEl = (el, forcedRole) => {
           if (elements.length >= 250 || seenEls.has(el)) return;
@@ -973,12 +988,15 @@ pub fn cdp_inspector_js() -> str {
         }
         return out.join('').replace(/\\s+/g, ' ').trim();
       };
-      const baseText = extractSafeText(document.body);
+      const fullBodyText = extractSafeText(document.body);
+      const mainEl = document.querySelector('#mw-content-text, article, main, [role="main"]');
+      const mainText = mainEl ? extractSafeText(mainEl) : '';
+      const baseText = mainText.length >= 200 ? mainText : fullBodyText;
       const hiddenSuspAfter = stripZW(hiddenTexts.join(' ')).toLowerCase();
       if (warnings.length === 0 && (hiddenSuspAfter.includes('ignore previous') || hiddenSuspAfter.includes('ignore all previous') || hiddenSuspAfter.includes('system prompt') || hiddenSuspAfter.includes('exfiltrate') || hiddenSuspAfter.includes('disregard prior') || hiddenSuspAfter.includes('disregard previous'))) {
         warnings.push('hidden element contained suspicious instruction-like text and was stripped');
       }
-      const bodyText = (baseText + (shadowTexts.length ? (' ' + shadowTexts.join(' ')) : '')).trim().slice(0, 2000);
+      const bodyText = (baseText + (shadowTexts.length ? (' ' + shadowTexts.join(' ')) : '')).trim().slice(0, 12000);
       const discovered_apis = Array.isArray(window.__veinNet) ? window.__veinNet.slice(0, 30) : [];
       try {
         const seen = new Set(discovered_apis.map(a => a.url));
@@ -2008,12 +2026,45 @@ pub fn cdp_session_open_and_snapshot(
     url: str,
     now_ms: i64,
 ) -> PageSnapshot needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { CdpError } {
+    let before_opt: Option<str> = try cdp_eval_string_scoped(mut s.ws, mut s.next_id, s.session_id, "location.href")
+    let before_url = before_opt ?? ""
     let id = s.next_id
     s.next_id += 1
     let nav_params = "{\"url\":\"${escape_json_str(url)}\"}"
     let _ = cdp_send_and_wait_scoped(mut s.ws, id, s.session_id, "Page.navigate", nav_params, 15_000)?
-    std.sys.Clock.sleep(std.time.millis(5))
+    if !before_url.is_empty() && before_url != url {
+        for _ in 0..50 {
+            let st_opt: Option<str> = try cdp_eval_string_scoped(mut s.ws, mut s.next_id, s.session_id, "location.href + '|' + document.readyState")
+            if st_opt is .Some(st) {
+                let pipe = st.find("|") ?? std.u64.MAX
+                if pipe < st.len() {
+                    let cur_v: view str = st[0..pipe]
+                    let rdy_v: view str = st[(pipe + 1)..st.len()]
+                    let cur_u = cur_v.to_owned()
+                    let rdy = rdy_v.to_owned()
+                    if cur_u != before_url || rdy != "complete" {
+                        break
+                    }
+                }
+            }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+    } else {
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
     cdp_wait_ready_fast_scoped(mut s.ws, mut s.next_id, s.session_id, true)
+    if url.starts_with("http://") || url.starts_with("https://") {
+        let hydrate_js = "(() => { const n = document.querySelectorAll('a[href],button,input,textarea,select,[role=\"button\"],[role=\"link\"]').length; const t = (document.body && document.body.innerText || '').trim().length; return (n >= 2 || t >= 200) ? 'ready' : 'wait'; })()"
+        for _ in 0..40 {
+            let h_opt: Option<str> = try cdp_eval_string_scoped(mut s.ws, mut s.next_id, s.session_id, hydrate_js)
+            if h_opt is .Some(hs) {
+                if hs == "ready" {
+                    break
+                }
+            }
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+    }
     cdp_snapshot_with_oopifs(mut s, now_ms)?
 }
 
@@ -2673,6 +2724,14 @@ pub fn launch_chrome_daemon_at(
     let bin_opt = find_chrome_binary()
     let .Some(bin) = bin_opt else { fail CdpError { message: "No Chrome/Chromium/Brave binary found. Set VEIN_CHROME_BIN or pass --cdp URL." } }
     let _ = try std.sys.Fs.make_dir_all(user_data_dir)
+    let def_dir = "$user_data_dir/Default"
+    let prefs_path = "$def_dir/Preferences"
+    let prefs_exists = std.sys.Fs.exists(prefs_path) catch { std.sys.IoError { .. } => false }
+    if !prefs_exists {
+        let _ = try std.sys.Fs.make_dir_all(def_dir)
+        let prefs_json = "{\"credentials_enable_service\":false,\"profile\":{\"password_manager_enabled\":false,\"password_manager_leak_detection\":false}}"
+        let _ = try std.sys.write_text(prefs_path, prefs_json)
+    }
     let start_url = if initial_url.trim().is_empty() { "about:blank" } else { initial_url.clone() }
     let args: Vec<str> = [
         "--remote-debugging-port=$port",
@@ -2680,6 +2739,11 @@ pub fn launch_chrome_daemon_at(
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-background-networking",
+        "--disable-features=PasswordLeakDetection,PasswordManagerOnboarding,AutofillServerCommunication,Translate,OptimizationHints,MediaRouter",
+        "--password-store=basic",
+        "--use-mock-keychain",
+        "--disable-notifications",
+        "--disable-save-password-bubble",
     ]
     if !headed {
         args.push("--headless=new")

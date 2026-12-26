@@ -36,6 +36,24 @@ test "mcp server handles initialize, tools/list, and tools/call end to end" {
         let list_reply = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}", .None)
         assert list_reply is .Some(r)
             && r.contains("vein_open")
+            && r.contains("vein_do")
+            && r.contains("vein_read")
+            && r.contains("vein_find")
+            && r.contains("vein_screenshot")
+            && r.contains("vein_api_call")
+            && r.contains("vein_run_playbook")
+            && r.contains("vein_handoff")
+            && !r.contains("vein_tab_close")
+            && r.split("\"inputSchema\"").len() == 9
+
+        let all_opts = McpServerOpts { all_tools: true }
+        let (all_list_reply, nw_all) = handle_mcp_line_warm("{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/list\",\"params\":{}}", all_opts, .None)
+        close_optional_cdp(move nw_all)
+        assert all_list_reply is .Some(r)
+            && r.contains("vein_open")
+            && r.contains("vein_do")
+            && r.contains("vein_read")
+            && r.contains("vein_find")
             && r.contains("vein_act")
             && r.contains("vein_scroll")
             && r.contains("vein_wait")
@@ -59,14 +77,25 @@ test "mcp server handles initialize, tools/list, and tools/call end to end" {
             && r.contains("\"block_media\"")
             && r.contains("hover")
             && r.contains("vein_replay")
+            && r.split("\"inputSchema\"").len() == 29
 
         let tools_json = mcp_tools_list_json()
         assert tools_json.contains("vein_navigate") && tools_json.contains("vein_cookies")
         let count_parts = tools_json.split("\"inputSchema\"")
-        assert count_parts.len() == 26
+        assert count_parts.len() == 29
 
         let disc_reply = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"server/discover\",\"params\":{}}", .None)
         assert disc_reply is .Some(r)
+            && r.contains("2026-07-28")
+            && r.contains("vein_open")
+            && r.contains("vein_do")
+            && r.contains("vein_read")
+            && r.contains("vein_find")
+            && r.split("\"inputSchema\"").len() == 9
+
+        let (disc_all_reply, nw_da) = handle_mcp_line_warm("{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"server/discover\",\"params\":{}}", all_opts, .None)
+        close_optional_cdp(move nw_da)
+        assert disc_all_reply is .Some(r)
             && r.contains("2026-07-28")
             && r.contains("vein_scroll")
             && r.contains("vein_wait")
@@ -87,6 +116,18 @@ test "mcp server handles initialize, tools/list, and tools/call end to end" {
 
         let open_reply = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"vein_open\",\"arguments\":{\"url\":\"https://example.com/\",\"session_id\":\"m1\"}}}", .None)
         assert open_reply is .Some(r) && r.contains("Portal") && r.contains("@e1")
+
+        let open_read_reply = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":44,\"method\":\"tools/call\",\"params\":{\"name\":\"vein_open\",\"arguments\":{\"url\":\"https://example.com/\",\"session_id\":\"m_read\",\"mode\":\"read\"}}}", .None)
+        assert open_read_reply is .Some(r) && r.contains("Portal") && !r.contains("ELEMENTS")
+
+        let read_reply = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":45,\"method\":\"tools/call\",\"params\":{\"name\":\"vein_read\",\"arguments\":{\"session_id\":\"m1\",\"offset\":0,\"max_chars\":500}}}", .None)
+        assert read_reply is .Some(r) && r.contains("Portal") && !r.contains("ELEMENTS")
+
+        let find_reply = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":46,\"method\":\"tools/call\",\"params\":{\"name\":\"vein_find\",\"arguments\":{\"session_id\":\"m1\",\"query\":\"Next\"}}}", .None)
+        assert find_reply is .Some(r) && r.contains("@e1") && r.contains("Next")
+
+        let do_block_reply = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":47,\"method\":\"tools/call\",\"params\":{\"name\":\"vein_do\",\"arguments\":{\"session_id\":\"m1\",\"steps\":[{\"action\":\"click\",\"target\":\"text:Delete Data\"}]}}}", .None)
+        assert do_block_reply is .Some(r) && r.contains("needs_approval") && r.contains("\"isError\":true")
 
         let cons_reply = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":40,\"method\":\"tools/call\",\"params\":{\"name\":\"vein_console\",\"arguments\":{\"session_id\":\"m1\"}}}", .None)
         assert cons_reply is .Some(r) && r.contains("[]") && r.contains("\"isError\":false")

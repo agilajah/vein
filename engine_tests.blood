@@ -231,3 +231,73 @@ test "drag_warm validates coordinates and enforces read-only mode" {
         assert ro_res.status == "denied"
     }
 }
+
+test "resolve_target_ref, text delta, and batch execution work with approval gate" {
+    let p1 = "<html><head><title>Step1</title></head><body><a href=\"/step2\">Go Step Two</a><button id=\"del\">Delete All</button><p>Welcome to the starting dashboard screen.</p></body></html>"
+    let p2 = "<html><head><title>Step2</title></head><body><a href=\"/step1\">Back One</a><button id=\"wipe\">Delete Everything</button><p>Completed navigation to the second screen with status OK.</p></body></html>"
+    let h1 = http.ClientHeaders.new()
+    h1.append("content-type", "text/html")?
+    let h2 = http.ClientHeaders.new()
+    h2.append("content-type", "text/html")?
+    let cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Url { url: "https://batch.example.com/" },
+                reply: .Ok { status: 200u16, headers: move h1, body: std.bytes.of_str(p1) },
+            },
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Url { url: "https://batch.example.com/step2" },
+                reply: .Ok { status: 200u16, headers: move h2, body: std.bytes.of_str(p2) },
+            },
+        ],
+    }
+
+    let delta = compute_text_delta_snippet("Cart count: 0 items", "Cart count: 1 items added!", 120)
+    assert delta.contains("1 items added!")
+
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Dns.Live,
+        http.DnsLookup,
+        sql.sqlite.Memory,
+        http.Client.Stub(move cfg),
+    } {
+        init_schema()?
+        let r = open_url("b1", "https://batch.example.com/", "fast", .None, false, false)
+        assert r.ok
+
+        let snap_opt = latest_snapshot("b1")?
+        let .Some(snap) = snap_opt else { assert false; return }
+        assert resolve_target_ref(snap, "text:go step two") == "@e1"
+        assert resolve_target_ref(snap, "role:button:delete") == "@e2"
+
+        let steps_ok: Vec<BatchActionStep> = [
+            BatchActionStep { action: "click", target: "text:Go Step Two" },
+        ]
+        let (br1, w1) = perform_batch_warm("b1", steps_ok.view_of(), false, .None, .None)
+        close_optional_cdp(move w1)
+        assert br1.ok
+        assert br1.url == "https://batch.example.com/step2"
+        assert br1.rendered_diff.contains("NAVIGATED:")
+        assert br1.rendered_diff.contains("EXCERPT:")
+        assert br1.rendered_diff.contains("Back One")
+
+        let steps_gate: Vec<BatchActionStep> = [
+            BatchActionStep { action: "click", target: "role:button:Delete Everything" },
+        ]
+        let (br2, w2) = perform_batch_warm("b1", steps_gate.view_of(), false, .None, .None)
+        close_optional_cdp(move w2)
+        assert !br2.ok
+        assert br2.status == "needs_approval"
+        assert br2.message.contains("batch stopped at step #1/1")
+    }
+}

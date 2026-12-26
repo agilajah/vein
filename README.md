@@ -23,6 +23,10 @@ Most agent browsers waste time, tokens, or trust in one of three ways:
 `vein` compiles to a single native binary and solves all three:
 
 - **3-tier auto-fallback (`fast` -> `lightpanda` / `blood-browser` -> `chrome`):** Reads simple pages over native HTTP (`fast` lane, ~11.5 ms, 0 MB Chrome RAM), optionally drives [Lightpanda](https://lightpanda.io) (`--engine lightpanda`) or Blood Browser (`--engine blood-browser`), and automatically escalates to real Chrome when a page needs JS or the alternate engine fails.
+- **Batched multi-step actions (`vein_do` / `vein do`):** Executes multiple form and navigation steps in one round-trip with `@eN`, `text:<label>`, `role:<role>:<name>`, and `xy:X,Y` targets. Stops immediately on `needs_approval` and returns the new page's compact view when a batch navigates.
+- **Clean main-content reader & 0 ms local search (`vein_read` / `vein_find`):** Extracts main article content (skipping nav boilerplate while keeping full hidden-text security scans), paginates cleanly with zero element-list noise, and searches all 250 elements, discovered APIs, and main text locally.
+- **Lean MCP toolset (8 default / 28 total):** Default `vein mcp` exposes 8 core tools (`vein_open`, `vein_do`, `vein_read`, `vein_find`, `vein_screenshot`, `vein_api_call`, `vein_run_playbook`, `vein_handoff`) to keep prompt overhead small. Pass `--all-tools` to list all 28 (all 28 remain callable either way).
+- **Headless reliability:** Disables Chrome password-leak and autofill modals that swallow headless clicks, auto-hydrates Fast Lane sessions on interactive actions, and recovers hung tabs automatically.
 - **Set-of-Mark visual grounding (`--marks`):** Captures PNG screenshots with red `#DC2626` boxes and `@eN` labels drawn on every interactive element, then removes the overlay so the page stays untouched (`vein screenshot --marks`, or `marks: true` in MCP `vein_screenshot`).
 - **Media and tracker blocking (`--block-media`):** Drops images, fonts, video, and common analytics scripts through CDP `Network.setBlockedURLs` so pages load faster and lighter.
 - **Self-healing playbooks:** Replays compiled JSON workflows with 0 LLM calls. If a saved selector breaks after a UI update, it tries `role+name`, case-insensitive `role+name`, `name_contains`, and `button`/`link` swaps before handing control back with `needs_ai_fallback`.
@@ -40,7 +44,7 @@ Most agent browsers waste time, tokens, or trust in one of three ways:
 - **WebMCP detection:** Reads both declarative `<form toolname="...">` / `application/webmcp+json` tools and imperative `navigator.modelContext` tools in Chrome.
 - **Built-in safety firewall:** Strips hidden DOM content, flags prompt-injection phrases, fences page and API output, blocks unsafe URL schemes and private IPs by default, and pauses high-risk clicks, consequential WebMCP tools, and risky API calls until explicitly approved.
 - **SQLite flight recorder:** Saves every session, policy, active tab, snapshot, diff, and warning locally via `sql.sqlite` (`bsqlite`) for replay and playbook compilation.
-- **Native MCP stdio server:** Exposes **25 tools** over newline-delimited JSON-RPC 2.0 supporting both `2025-11-25` (`initialize`) and `2026-07-28` (`server/discover`).
+- **Native MCP stdio server:** Exposes **8 core tools by default** (**28 total** with `--all-tools`) over newline-delimited JSON-RPC 2.0 supporting both `2025-11-25` (`initialize`) and `2026-07-28` (`server/discover`).
 
 ## What the agent sees
 
@@ -116,7 +120,7 @@ python3 bench/compare.py
 python3 bench/run_bench.py
 ```
 
-### Multi-round suite (`bench/suite.py`, 5 rounds, real Chrome)
+### Multi-round suite (`bench/suite.py`, 2 rounds, real Chrome)
 
 Measured against `@playwright/mcp@latest` (`--headless --browser=chrome --isolated`, calling `browser_snapshot` whenever responses link a `.yml` file instead of returning refs inline):
 
@@ -124,30 +128,56 @@ Measured against `@playwright/mcp@latest` (`--headless --browser=chrome --isolat
 
 | Metric | `@playwright/mcp` | `vein` (MCP diff) | `vein` (Compiled Playbook) |
 |---|---:|---:|---:|
-| Total response chars (median) | 30,451 | **4,799** (84.2% fewer, 6.3x smaller) | **0 LLM tokens** |
-| Est. tokens (`chars/4`) | 7,613 | **1,200** | **0** |
-| Per-action latency (median / p95) | 551.9 / 590.9 ms | **33.5 / 63.4 ms** | — |
-| 6-step wall clock (median) | 2,315.7 ms | **203.3 ms** (11.4x faster) | **202.4 ms** (11.4x faster, PASS) |
+| Total response chars (median) | 30,446 | **7,128** (76.6% fewer, 4.3x smaller) | **0 LLM tokens** |
+| Est. tokens (`chars/4`) | 7,612 | **1,782** | **0** |
+| Per-action latency (median / p95) | 545.9 / 575.4 ms | **33.3 / 51.8 ms** | — |
+| 6-step wall clock (median) | 2,290.5 ms | **194.7 ms** (11.8x faster) | **193.0 ms** (11.9x faster, PASS) |
 
 #### Workload B — Dense 100-row SaaS dashboard (10-step flow)
 
 | Metric | `@playwright/mcp` | `vein` (MCP diff) | `vein` (Compiled Playbook) |
 |---|---:|---:|---:|
-| Total response chars (median) | 144,052 | **13,248** (90.8% fewer, 10.9x smaller) | **0 LLM tokens** |
-| Est. tokens (`chars/4`) | 36,013 | **3,312** | **0** |
-| Per-action latency (median / p95) | 557.8 / 624.3 ms | **33.6 / 53.1 ms** | — |
-| 10-step wall clock (median) | 4,133.9 ms | **328.6 ms** (12.6x faster) | **338.7 ms** (12.2x faster, PASS) |
+| Total response chars (median) | 141,099 | **7,351** (94.8% fewer, 19.2x smaller) | **0 LLM tokens** |
+| Est. tokens (`chars/4`) | 35,275 | **1,838** | **0** |
+| Per-action latency (median / p95) | 551.5 / 566.4 ms | **32.8 / 37.9 ms** | — |
+| 10-step wall clock (median) | 4,085.4 ms | **312.3 ms** (13.1x faster) | **321.1 ms** (12.7x faster, PASS) |
 
 #### Footprint, throughput & memory
 
 | Metric | Measured | Note |
 |---|---:|---|
-| Single binary size | **7.04 MB** | native release binary (no Node/Playwright) |
-| Cold CLI startup (`--version`, 20 runs) | **9.0 ms** median / 10.2 ms p95 | native startup |
-| 50-page crawl (Fast Lane) | **60.5 ms** (**827.1 pages/s**) | **9.6 MB** RSS, `0 MB` Chrome |
-| 50-page crawl (Warm Chrome CDP) | **1,405.0 ms** (**35.6 pages/s**) | persistent WebSocket |
-| Peak RSS (`vein mcp` + Chrome) | **6.6 MB + 572.2 MB** | vs `@playwright/mcp` tree **894.1 MB** |
-| `vein_wait` (180 ms dynamic DOM, 5 runs) | **188.6 ms** median / 221.5 ms p95 | 25 ms polling |
+| Single binary size | **7.18 MB** | native release binary (no Node/Playwright) |
+| Cold CLI startup (`--version`, 20 runs) | **5.9 ms** median / 9.2 ms p95 | native startup |
+| 50-page crawl (Fast Lane) | **48.0 ms** (**1,042.5 pages/s**) | **9.5 MB** RSS, `0 MB` Chrome |
+| 50-page crawl (Warm Chrome CDP) | **1,065.4 ms** (**46.9 pages/s**) | persistent WebSocket |
+| Peak RSS (`vein mcp` + Chrome) | **16.1 MB + 886.0 MB** | vs `@playwright/mcp` tree **908.9 MB** |
+| `vein_wait` (180 ms dynamic DOM, 5 runs) | **192.9 ms** median / 194.4 ms p95 | 25 ms polling |
+
+### Real LLM shootout (`bench/llm_shootout.py`)
+
+Measured end-to-end with `claude -p --model haiku` across 5 live public tasks (strict JSON verification; password safety gates enabled on `vein`):
+
+| Tool | Pass | Total turns | Wall clock | Total API tokens | Total USD cost |
+|---|---:|---:|---:|---:|---:|
+| **`vein 0.4.0`** | **5/5** | **26** | **62.96 s** | **620,705** | **\$0.0249** |
+| `@playwright/mcp` | 5/5 | 36 | 76.23 s | 789,846 | \$0.0300 |
+
+Per-task breakdown (`vein 0.4.0` vs `@playwright/mcp`):
+
+| Task | `vein` turns / wall / cost | `@playwright/mcp` turns / wall / cost |
+|---|---:|---:|
+| `github_vein` | **6** / 23.40 s / \$0.0079 | 7 / **19.42 s** / **\$0.0072** |
+| `hackernews_top` | **3 / 6.36 s / \$0.0034** | 6 / 12.41 s / \$0.0074 |
+| `wikipedia_browser` | **3 / 5.84 s / \$0.0036** | 6 / 12.87 s / \$0.0048 |
+| `saucedemo_cart` *(password gate)* | **8 / 11.57 s / \$0.0053** | 10 / 13.90 s / \$0.0058 |
+| `herokuapp_login` *(password gate)* | **6 / 15.79 s / \$0.0047** | 7 / 17.63 s / \$0.0049 |
+
+### 50-website live test (`bench/battle_test.py`)
+
+Tested across 5 categories × 10 top public websites (Developer & Docs, Reference & Knowledge, News & Media, E-Commerce & Interactive, SaaS/Search/Productivity):
+
+- **39/39 non-bot-gated sites passed cleanly** (0 crashes, 0 tab-hang cascades, max output **21,300 chars**, **8/8** `--marks` screenshots passed).
+- **11/50 sites** hit anti-bot/Cloudflare/DataDome verification walls and were reported honestly as gated (never bypassed).
 
 #### Rich Chrome interaction parity (10/10 PASS)
 
@@ -255,6 +285,9 @@ python3 examples/demo.py --headless --fast  # quick headless check
 |---|---|
 | `vein open <url> [--lane auto\|fast\|chrome] [--block-media] [--text] [--allow-private] [--json]` | Open a page (auto-escalates SPAs to CDP) and print its `@eN` map |
 | `vein map [--text] [--json]` | Print the latest active page map |
+| `vein read [--offset N] [--max-chars N]` | Read clean main-content text with pagination (no element list) |
+| `vein find <query> [--role ROLE]` | Search all elements, discovered APIs, and main text locally (0 ms) |
+| `vein do <json_steps> [--approve] [--json]` | Run a batch of actions in one command (`@eN`, `text:`, `role:`, `xy:`) |
 | `vein diff [--json]` | Print the structural diff from the last step |
 | `vein back \| forward \| reload [--json]` | Navigate browser history or reload the active tab |
 | `vein click <@eN> \| --xy X,Y [--approve] [--json]` | Real browser click (`isTrusted: true`) on a ref, shadow DOM, iframe/OOPIF, or canvas coordinates |
@@ -284,7 +317,7 @@ python3 examples/demo.py --headless --fast  # quick headless check
 | `vein doctor [--json]` | Show detected browser engines, DB path, and MCP setup commands |
 | `vein chrome start\|stop [--profile NAME] [--port N] [--headed]` | Launch or stop a persistent Chrome CDP daemon manually |
 | `vein engine start\|stop [--engine chrome\|lightpanda\|blood-browser] [--profile NAME] [--port N] [--headed]` | Launch or stop a Chrome, Lightpanda, or Blood Browser CDP daemon |
-| `vein mcp [--engine chrome\|lightpanda\|blood-browser] [--profile NAME] [--block-media] [--cdp URL] [--headed]` | Start the MCP stdio server (warm WS + lazy auto-start) |
+| `vein mcp [--engine chrome\|lightpanda\|blood-browser] [--profile NAME] [--block-media] [--all-tools] [--cdp URL] [--headed]` | Start the MCP stdio server (8 core tools by default; `--all-tools` lists all 28) |
 
 All session/engine commands also accept `--session ID` (default `default`), `--profile NAME` (default `default`), `--engine chrome|lightpanda|blood-browser`, `--cdp URL`, `--headed`, and `--db PATH`.
 
@@ -303,11 +336,20 @@ Add `vein` to any MCP client config:
 }
 ```
 
-### Exposed tools (25)
+### Exposed tools (8 core default / 28 total with `--all-tools`)
+
+Default `vein mcp` lists these **8 core tools** to minimize per-turn prompt tokens: `vein_open`, `vein_do`, `vein_read`, `vein_find`, `vein_screenshot`, `vein_api_call`, `vein_run_playbook`, and `vein_handoff`. Pass `--all-tools` to list all **28 tools** below (all 28 remain callable by name either way).
 
 | Tool | Description |
 |---|---|
-| `vein_open` | Open a URL via `auto`, `fast`, or `chrome` lane (auto-escalates SPAs, supports `block_media`) with safety filtering and `@eN` map |
+| `vein_open` | Open a URL via `auto`, `fast`, or `chrome` lane (`mode`: `compact` default, `read`, or `full`; supports `block_media`) |
+| `vein_do` | Execute one or more batched actions (`steps=[{action,target,value,approved}]`) with `@eN`, `text:`, `role:`, and `xy:` targets |
+| `vein_read` | Read clean main-content text of the current page with pagination (`offset`, `max_chars`) |
+| `vein_find` | Search all elements (including omitted ones), discovered APIs, and main text locally (0 ms) |
+| `vein_screenshot` | Return a PNG screenshot as an MCP image block (`marks: true` draws `@eN` boxes; optionally writes to `path`) |
+| `vein_api_call` | Execute an HTTP API request inside the authenticated Chrome session with policy gating and fenced output |
+| `vein_run_playbook` | Replay a compiled playbook with 0 LLM calls (supports `block_media`), returning `needs_ai_fallback` and live map if the UI changed |
+| `vein_handoff` | Take-the-Wheel human handoff (`start` opens visible Chrome on the same profile; `resume` re-attaches) |
 | `vein_map` | Return the latest compact `@eN` page map for a session |
 | `vein_diff` | Return the structural diff from the most recent step |
 | `vein_act` | Run `click`, `hover`, `type`, `press` (supports `Shift+Tab`, `Cmd+A`, `Ctrl+K`), `select`, or `webmcp` (`xy:X,Y`) |
@@ -319,19 +361,19 @@ Add `vein` to any MCP client config:
 | `vein_cookies` | Export cookies as JSON or import a cookie JSON array (respects read-only mode on import) |
 | `vein_scroll` | Scroll the active page `down`, `up`, `top`, or `bottom` |
 | `vein_wait` | Wait for a CSS selector or text string to appear (including open Shadow DOM) |
-| `vein_screenshot` | Return a PNG screenshot as an MCP image block (`marks: true` draws `@eN` boxes; optionally writes to `path`) |
 | `vein_tabs` | List open page tabs |
 | `vein_tab_new` | Open a new tab, switch the session to it, and return its map |
 | `vein_tab_switch` | Switch the session to another open tab by ID or prefix |
 | `vein_tab_close` | Close an open tab by ID or prefix |
 | `vein_webmcp` | List WebMCP tools detected on the active page |
 | `vein_apis` | List hidden JSON/XHR/fetch API endpoints discovered on the active page |
-| `vein_api_call` | Execute an HTTP API request inside the authenticated Chrome session with policy gating and fenced output |
 | `vein_compile` | Compile a recorded session into a deterministic 0-LLM-call playbook JSON |
-| `vein_run_playbook` | Replay a compiled playbook with 0 LLM calls (supports `block_media`), returning `needs_ai_fallback` and live map if the UI changed |
-| `vein_handoff` | Take-the-Wheel human handoff (`start` opens visible Chrome on the same profile; `resume` re-attaches) |
 | `vein_replay` | Inspect recorded steps or one snapshot from SQLite |
 | `vein_policy` | View or update safety rules for a session |
+
+## Agent skill
+
+Copy or reference [SKILL.md](SKILL.md) in Claude Code, Codex, Cursor, or any `SKILL.md`-compatible agent framework for ready-to-use setup and safety guidance.
 
 ## Environment variables
 
