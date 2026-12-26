@@ -301,3 +301,39 @@ test "resolve_target_ref, text delta, and batch execution work with approval gat
         assert br2.message.contains("batch stopped at step #1/1")
     }
 }
+
+test "auto lane does not escalate to chrome when redirect is blocked by policy" {
+    let redir_h = http.ClientHeaders.new()
+    redir_h.append("location", "http://169.254.169.254/latest/meta-data/")?
+    let cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Url { url: "https://evil.example.com/bounce" },
+                reply: .Ok { status: 302u16, headers: move redir_h, body: std.bytes.of_str("") },
+            },
+        ],
+    }
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Dns.Live,
+        http.DnsLookup,
+        sql.sqlite.Memory,
+        http.Client.Stub(move cfg),
+    } {
+        init_schema()?
+        let opts = OpenCdpOpts { cdp_url: .Some("http://127.0.0.1:1"), auto_start: false, profile: "default", headed: false }
+        let (res, w) = open_url_warm("pol_no_esc", "https://evil.example.com/bounce", "auto", opts, false, false, .None)
+        close_optional_cdp(move w)
+        assert !res.ok
+        assert res.message.contains("blocked by policy")
+        assert !res.warnings.contains("auto-escalated")
+    }
+}

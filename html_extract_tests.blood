@@ -127,3 +127,15 @@ test "compact prioritizes controls, read paginates without elements, and find se
     assert found_txt.contains("token savings")
     assert found_txt.contains("<<<UNTRUSTED_WEBPAGE_CONTENT>>>")
 }
+
+test "html extractor handles multibyte utf8 immediately after short tags without trapping" {
+    let html = "<html><head><title>日本語テスト — Title</title></head><body><!-- real comment --><p>日本語</p><a href=\"/x\">—</a><b>©🚀</b><p>العربية Русский 한국어</p></body></html>"
+    let snap = extract_snapshot("https://jp.example.com/", html, "fast", 6000)
+    assert snap.title.contains("日本語テスト")
+    assert snap.text_excerpt.contains("日本語")
+    assert snap.text_excerpt.contains("العربية")
+    assert snap.text_excerpt.contains("©🚀")
+    assert !snap.text_excerpt.contains("real comment")
+    assert snap.elements.len() == 1
+    assert snap.elements[0].name == "—"
+}

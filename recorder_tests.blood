@@ -61,3 +61,40 @@ test "flight recorder persists sessions, steps, diffs, and policy updates" {
         assert get_active_tab_id("ses-1")? == .Some("TAB-DEF456")
     }
 }
+
+test "kv store and skill library persist, hint by domain, count runs, and delete" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+
+        assert get_kv("attached_cdp_url")? is .None
+        set_kv("attached_cdp_url", "http://127.0.0.1:9222")?
+        assert get_kv("attached_cdp_url")? == .Some("http://127.0.0.1:9222")
+        delete_kv("attached_cdp_url")?
+        assert get_kv("attached_cdp_url")? is .None
+
+        assert normalize_skill_domain("https://www.SauceDemo.com/inventory.html") == "saucedemo.com"
+        save_skill("sd-login", "https://www.saucedemo.com/", "Login and open cart", "{\"name\":\"sd-login\",\"steps\":[]}", "[\"user\"]", 3, 100)?
+        let sk_opt = get_skill("sd-login")?
+        assert sk_opt is .Some(sk) && sk.domain == "saucedemo.com" && sk.run_count == 0 && sk.step_count == 3
+
+        record_skill_run("sd-login", 3, 200)?
+        let sk2_opt = get_skill("sd-login")?
+        assert sk2_opt is .Some(sk2) && sk2.run_count == 1 && sk2.saved_steps_total == 3
+
+        let hint = render_domain_skill_hint("https://saucedemo.com/cart.html")
+        assert hint.contains("sd-login(3 steps)")
+
+        let other_hint = render_domain_skill_hint("https://example.org/")
+        assert other_hint.is_empty()
+
+        let list_all = list_skills("")?
+        assert list_all.len() == 1
+        let summary = render_skills_list(list_all.view_of())
+        assert summary.contains("sd-login")
+        assert summary.contains("params=user")
+
+        assert delete_skill("sd-login")?
+        assert !(delete_skill("sd-login")?)
+        assert list_skills("")?.len() == 0
+    }
+}

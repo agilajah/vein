@@ -107,3 +107,15 @@ test "zero-width obfuscation stripped and leaked secrets redacted" {
     assert c0 == 0
     assert same == "ordinary prose without keys"
 }
+
+test "redact secrets handles multibyte utf8 safely and redacts github_pat_" {
+    let sample = "日本語 العربية Русский — ©🚀 g"
+    sample.push("ithub_pat_")
+    sample.push("11ABCDEFG01234567890_abcdefghijklmnop done")
+    let (clean, count) = redact_secrets(sample)
+    assert count == 1
+    assert clean.contains("日本語")
+    assert clean.contains("©🚀")
+    assert clean.contains("[REDACTED]")
+    assert !clean.contains("11ABCDEFG01234567890")
+}

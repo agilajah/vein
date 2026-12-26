@@ -36,6 +36,30 @@ priv struct McpFindArgs {
 }
 
 @derive(std.Json)
+priv struct McpFetchManyArgs {
+    pub session_id: str = "default"
+    pub urls: Vec<str> = []
+    pub query: str = ""
+    pub max_chars_per_url: u64 = 1200u64
+    pub max_in_flight: u64 = 10u64
+    pub allow_private_ips: bool = false
+}
+
+@derive(std.Json)
+priv struct McpSkillArgs {
+    pub session_id: str = "default"
+    pub mode: str = "list"
+    pub name: str = ""
+    pub description: str = ""
+    pub domain: str = ""
+    pub params: Vec<str> = []
+    pub vars: Vec<str> = []
+    pub allow_private_ips: bool = false
+    pub approved: bool = false
+    pub block_media: bool = false
+}
+
+@derive(std.Json)
 priv struct McpMapArgs {
     pub session_id: str = "default"
     pub include_text: bool = false
@@ -221,9 +245,10 @@ pub fn mcp_core_tools_array_json() -> str {
         "{\"name\":\"vein_do\",\"description\":\"Execute one or more actions in a single call (steps=[{action,target,value,approved}] or single action/target/value). Targets accept @eN, text:<label>, role:<role>:<name>, or xy:X,Y. Stops cleanly on needs_approval.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"steps\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"click\",\"hover\",\"type\",\"press\",\"select\",\"scroll\",\"wait\",\"back\",\"forward\",\"reload\",\"webmcp\"]},\"target\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"},\"approved\":{\"type\":\"boolean\"},\"timeout_ms\":{\"type\":\"integer\"}},\"required\":[\"action\"]}},\"action\":{\"type\":\"string\"},\"target\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"},\"approved\":{\"type\":\"boolean\"}}}}",
         "{\"name\":\"vein_read\",\"description\":\"Read clean main-content text of the current page with pagination (no element list).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"},\"max_chars\":{\"type\":\"integer\"}}}}",
         "{\"name\":\"vein_find\",\"description\":\"Search all elements (even omitted ones), discovered APIs, and main text locally on the current snapshot (0ms).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"}}}}",
+        "{\"name\":\"vein_fetch_many\",\"description\":\"Fetch, sanitize, and filter up to 200 URLs in parallel via native Fast Lane HTTP (0 MB Chrome). Optional query returns only matching snippets.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"urls\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"query\":{\"type\":\"string\"},\"max_chars_per_url\":{\"type\":\"integer\"},\"max_in_flight\":{\"type\":\"integer\"},\"allow_private_ips\":{\"type\":\"boolean\"}},\"required\":[\"urls\"]}}",
         "{\"name\":\"vein_screenshot\",\"description\":\"Capture a PNG screenshot from the active Chrome tab (marks=true draws @eN Set-of-Mark boxes).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"marks\":{\"type\":\"boolean\"}}}}",
         "{\"name\":\"vein_api_call\",\"description\":\"Execute an HTTP API request inside the authenticated Chrome session with policy gating and fenced output.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"method\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"body_json\":{\"type\":\"string\"},\"approved\":{\"type\":\"boolean\"}},\"required\":[\"url\"]}}",
-        "{\"name\":\"vein_run_playbook\",\"description\":\"Run a compiled playbook deterministically with 0 LLM calls.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"playbook_json\":{\"type\":\"string\"},\"vars\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"allow_private_ips\":{\"type\":\"boolean\"},\"approved\":{\"type\":\"boolean\"},\"block_media\":{\"type\":\"boolean\"}}}}",
+        "{\"name\":\"vein_skill\",\"description\":\"Built-in 0-token workflow memory: mode='list' shows saved skills, 'save' compiles current session into a reusable skill, 'run' replays deterministically with 0 LLM calls, 'delete' removes one.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"list\",\"save\",\"run\",\"delete\"]},\"name\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"},\"domain\":{\"type\":\"string\"},\"params\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"vars\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"allow_private_ips\":{\"type\":\"boolean\"},\"approved\":{\"type\":\"boolean\"},\"block_media\":{\"type\":\"boolean\"}}}}",
         "{\"name\":\"vein_handoff\",\"description\":\"Take-the-Wheel human handoff: mode='start' opens visible Chrome on the same profile for 2FA/login; mode='resume' re-attaches.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"start\",\"resume\"]},\"reason\":{\"type\":\"string\"},\"return_to_headless\":{\"type\":\"boolean\"}}}}",
     ]
     "[${std.text.join(tools, ",")}]"
@@ -235,6 +260,8 @@ pub fn mcp_tools_array_json() -> str {
         "{\"name\":\"vein_do\",\"description\":\"Execute one or more actions in a single call (steps=[{action,target,value,approved}] or single action/target/value). Targets accept @eN, text:<label>, role:<role>:<name>, or xy:X,Y.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"steps\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"click\",\"hover\",\"type\",\"press\",\"select\",\"scroll\",\"wait\",\"back\",\"forward\",\"reload\",\"webmcp\"]},\"target\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"},\"approved\":{\"type\":\"boolean\"},\"timeout_ms\":{\"type\":\"integer\"}},\"required\":[\"action\"]}},\"action\":{\"type\":\"string\"},\"target\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"},\"approved\":{\"type\":\"boolean\"}}}}",
         "{\"name\":\"vein_read\",\"description\":\"Read clean main-content text of the current page with pagination (no element list).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"},\"max_chars\":{\"type\":\"integer\"}}}}",
         "{\"name\":\"vein_find\",\"description\":\"Search all elements (even omitted ones), discovered APIs, and main text locally on the current snapshot (0ms).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"}}}}",
+        "{\"name\":\"vein_fetch_many\",\"description\":\"Fetch, sanitize, and filter up to 200 URLs in parallel via native Fast Lane HTTP (0 MB Chrome). Optional query returns only matching snippets.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"urls\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"query\":{\"type\":\"string\"},\"max_chars_per_url\":{\"type\":\"integer\"},\"max_in_flight\":{\"type\":\"integer\"},\"allow_private_ips\":{\"type\":\"boolean\"}},\"required\":[\"urls\"]}}",
+        "{\"name\":\"vein_skill\",\"description\":\"Built-in 0-token workflow memory: mode='list', 'save', 'run', or 'delete'.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"list\",\"save\",\"run\",\"delete\"]},\"name\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"},\"domain\":{\"type\":\"string\"},\"params\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"vars\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"allow_private_ips\":{\"type\":\"boolean\"},\"approved\":{\"type\":\"boolean\"},\"block_media\":{\"type\":\"boolean\"}}}}",
         "{\"name\":\"vein_map\",\"description\":\"Return the latest compact @eN interactive page map for a session.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"include_text\":{\"type\":\"boolean\"}}}}",
         "{\"name\":\"vein_diff\",\"description\":\"Return the structural diff from the most recent step in a session.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"}}}}",
         "{\"name\":\"vein_act\",\"description\":\"Perform click, hover, type, press (supports modifier combos like Shift+Tab, Cmd+A, Ctrl+K), select, or webmcp action on a target ref (or xy:X,Y for coordinate click/hover) with real browser input, risk gating, and diff output.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"action\":{\"type\":\"string\",\"enum\":[\"click\",\"hover\",\"type\",\"press\",\"select\",\"webmcp\"]},\"target\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"},\"approved\":{\"type\":\"boolean\"}},\"required\":[\"action\"]}}",
@@ -320,6 +347,9 @@ priv fn maybe_autostart_for_mcp(
 ) -> Result<Option<str>, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, sql.Db, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
     if opts.cdp_url is .Some(_) {
         return .Ok(opts.cdp_url.clone())
+    }
+    if resolve_attached_cdp_if_alive() is .Some(attached_u) {
+        return .Ok(.Some(attached_u))
     }
     if !opts.auto_start {
         return .Ok(.None)
@@ -414,8 +444,103 @@ pub fn handle_mcp_tool_warm(
                     res.rendered_map = render_snapshot_compact(snap, args.include_text, 45, 1200)
                 }
             }
+            let skill_hint = render_domain_skill_hint(res.url)
+            if !skill_hint.is_empty() {
+                res.rendered_map = "$skill_hint\n${res.rendered_map}"
+            }
         }
         return (mcp_text_result(render_action_result(res, true), !res.ok), move next_warm)
+    }
+    if name == "vein_fetch_many" {
+        let args = std.json.decode<McpFetchManyArgs>(args_json) ?? McpFetchManyArgs {}
+        if args.urls.len() == 0 {
+            return (mcp_text_result("missing required argument: urls", true), move warm_cdp)
+        }
+        let ses_opt: Option<SessionRecord> = try ensure_session(args.session_id, "fast", default_policy())
+        let pol = match ses_opt {
+            .Some(s) => decode_policy_or_default(s.policy_json)
+            .None => default_policy()
+        }
+        if args.allow_private_ips {
+            pol.block_private_ips = false
+        }
+        let t0 = now_millis()
+        let items = fast_fetch_many_with_policy(args.urls.view_of(), pol, args.query, args.max_chars_per_url, args.max_in_flight, t0)
+        let elapsed = now_millis() - t0
+        return (mcp_text_result(render_fetch_many_result(items.view_of(), args.query, elapsed), false), move warm_cdp)
+    }
+    if name == "vein_skill" {
+        let args = std.json.decode<McpSkillArgs>(args_json) ?? McpSkillArgs {}
+        let mode = ascii_lower(args.mode.trim())
+        if mode == "save" {
+            if args.name.trim().is_empty() {
+                return (mcp_text_result("skill save requires a non-empty name", true), move warm_cdp)
+            }
+            let steps: Vec<StepRecord> = match (try list_steps(args.session_id)) { .Ok(s) => s, .Err(_) => [] }
+            if steps.len() == 0 {
+                return (mcp_text_result("no steps recorded in session '${args.session_id}' to save", true), move warm_cdp)
+            }
+            let bindings = parse_kv_pairs(args.params.view_of())
+            let ts = now_millis()
+            let pb = compile_steps_to_playbook(args.session_id, args.name.trim(), steps.view_of(), bindings.view_of(), ts)
+            let inferred_dom = if !args.domain.trim().is_empty() {
+                normalize_skill_domain(args.domain)
+            } else {
+                normalize_skill_domain(steps[0].url)
+            }
+            let pb_json = std.json.encode<Playbook>(pb)
+            let params_json = std.json.encode<Vec<str>>(pb.params)
+            match (try save_skill(args.name.trim(), inferred_dom, args.description, pb_json, params_json, pb.steps.len().to_i64(), ts)) {
+                .Ok(_) => {
+                    let p_disp = if pb.params.len() > 0 { " (params: ${std.text.join(pb.params, ", ")})" } else { "" }
+                    return (mcp_text_result("saved skill '${args.name.trim()}' [$inferred_dom] with ${pb.steps.len()} step(s)$p_disp", false), move warm_cdp)
+                }
+                .Err(e) => return (mcp_text_result("failed to save skill: ${std.text.show(e)}", true), move warm_cdp)
+            }
+        }
+        if mode == "run" {
+            if args.name.trim().is_empty() {
+                return (mcp_text_result("skill run requires a non-empty name", true), move warm_cdp)
+            }
+            let sk_opt: Option<SkillRecord> = match (try get_skill(args.name.trim())) { .Ok(o) => o, .Err(_) => .None }
+            let .Some(sk) = sk_opt else {
+                return (mcp_text_result("skill '${args.name.trim()}' not found", true), move warm_cdp)
+            }
+            let pb_opt: Option<Playbook> = try std.json.decode<Playbook>(sk.playbook_json)
+            let .Some(pb) = pb_opt else {
+                return (mcp_text_result("stored playbook JSON for skill '${args.name.trim()}' is invalid", true), move warm_cdp)
+            }
+            let vars = parse_kv_pairs(args.vars.view_of())
+            let open_opts = OpenCdpOpts {
+                cdp_url: eff_cdp.clone(),
+                auto_start: opts.auto_start,
+                profile: opts.profile.clone(),
+                headed: opts.headed,
+                engine: opts.engine.clone(),
+                block_media: opts.block_media || args.block_media,
+            }
+            let (run_res, next_warm) = run_playbook_warm(args.session_id, pb, vars.view_of(), open_opts, args.allow_private_ips, args.approved, move warm_cdp)
+            if run_res.ok {
+                let _ = try record_skill_run(args.name.trim(), sk.step_count, now_millis())
+            }
+            return (mcp_text_result(render_playbook_run_result(run_res), !run_res.ok), move next_warm)
+        }
+        if mode == "delete" {
+            if args.name.trim().is_empty() {
+                return (mcp_text_result("skill delete requires a non-empty name", true), move warm_cdp)
+            }
+            match (try delete_skill(args.name.trim())) {
+                .Ok(deleted) => {
+                    if deleted {
+                        return (mcp_text_result("deleted skill '${args.name.trim()}'", false), move warm_cdp)
+                    }
+                    return (mcp_text_result("skill '${args.name.trim()}' not found", true), move warm_cdp)
+                }
+                .Err(e) => return (mcp_text_result("failed to delete skill: ${std.text.show(e)}", true), move warm_cdp)
+            }
+        }
+        let skills: Vec<SkillRecord> = match (try list_skills(args.domain)) { .Ok(s) => s, .Err(_) => [] }
+        return (mcp_text_result(render_skills_list(skills.view_of()), false), move warm_cdp)
     }
     if name == "vein_do" {
         let args = std.json.decode<McpDoArgs>(args_json) ?? McpDoArgs {}
@@ -760,12 +885,12 @@ pub fn handle_mcp_line_warm(
         return (.None, move warm_cdp)
     }
     if method == "initialize" {
-        let res = "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"vein\",\"version\":\"0.4.0\"}}"
+        let res = "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"vein\",\"version\":\"0.5.0\"}}"
         return (.Some(mcp_rpc_ok(id_raw, res)), move warm_cdp)
     }
     if method == "server/discover" {
         let list_json = if opts.all_tools { mcp_tools_array_json() } else { mcp_core_tools_array_json() }
-        let res = "{\"protocolVersion\":\"2026-07-28\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"vein\",\"version\":\"0.4.0\"},\"tools\":$list_json}"
+        let res = "{\"protocolVersion\":\"2026-07-28\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"vein\",\"version\":\"0.5.0\"},\"tools\":$list_json}"
         return (.Some(mcp_rpc_ok(id_raw, res)), move warm_cdp)
     }
     if method == "ping" {

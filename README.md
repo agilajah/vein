@@ -25,7 +25,10 @@ Most agent browsers waste time, tokens, or trust in one of three ways:
 - **3-tier auto-fallback (`fast` -> `lightpanda` / `blood-browser` -> `chrome`):** Reads simple pages over native HTTP (`fast` lane, ~11.5 ms, 0 MB Chrome RAM), optionally drives [Lightpanda](https://lightpanda.io) (`--engine lightpanda`) or Blood Browser (`--engine blood-browser`), and automatically escalates to real Chrome when a page needs JS or the alternate engine fails.
 - **Batched multi-step actions (`vein_do` / `vein do`):** Executes multiple form and navigation steps in one round-trip with `@eN`, `text:<label>`, `role:<role>:<name>`, and `xy:X,Y` targets. Stops immediately on `needs_approval` and returns the new page's compact view when a batch navigates.
 - **Clean main-content reader & 0 ms local search (`vein_read` / `vein_find`):** Extracts main article content (skipping nav boilerplate while keeping full hidden-text security scans), paginates cleanly with zero element-list noise, and searches all 250 elements, discovered APIs, and main text locally.
-- **Lean MCP toolset (8 default / 28 total):** Default `vein mcp` exposes 8 core tools (`vein_open`, `vein_do`, `vein_read`, `vein_find`, `vein_screenshot`, `vein_api_call`, `vein_run_playbook`, `vein_handoff`) to keep prompt overhead small. Pass `--all-tools` to list all 28 (all 28 remain callable either way).
+- **Parallel multi-URL research (`vein_fetch_many` / `vein fetch-many`):** Powered by Blood's non-blocking `http.Client.Reactor` + `std.tasks.PoolTasks` with wave-chunked concurrency (up to `200` URLs, `max_in_flight` up to `64`, `0 MB` Chrome RAM), redirect/SSRF/downgrade checks, hidden-text stripping, and optional query snippet filtering.
+- **Built-in SQLite skill library (`vein_skill` / `vein skill`):** Saves compiled workflows in SQLite (`vein_skills`), shows domain-matched skill hints automatically on `vein_open`, and replays repeatable flows in milliseconds with **0 LLM calls**.
+- **Seamless Chrome attach (`vein attach` / `vein detach`):** Auto-discovers a running Chrome CDP session (`--cdp`, `VEIN_CDP_URL`, `DevToolsActivePort`, or ports `9222–9229`), persists it in SQLite KV, and reports both running and attached endpoints in `vein doctor`.
+- **Lean MCP toolset (9 default / 30 total):** Default `vein mcp` exposes 9 core tools (`vein_open`, `vein_do`, `vein_read`, `vein_find`, `vein_fetch_many`, `vein_screenshot`, `vein_api_call`, `vein_skill`, `vein_handoff`) to keep prompt overhead small. Pass `--all-tools` to list all 30 (all 30 remain callable either way).
 - **Headless reliability:** Disables Chrome password-leak and autofill modals that swallow headless clicks, auto-hydrates Fast Lane sessions on interactive actions, and recovers hung tabs automatically.
 - **Set-of-Mark visual grounding (`--marks`):** Captures PNG screenshots with red `#DC2626` boxes and `@eN` labels drawn on every interactive element, then removes the overlay so the page stays untouched (`vein screenshot --marks`, or `marks: true` in MCP `vein_screenshot`).
 - **Media and tracker blocking (`--block-media`):** Drops images, fonts, video, and common analytics scripts through CDP `Network.setBlockedURLs` so pages load faster and lighter.
@@ -44,7 +47,7 @@ Most agent browsers waste time, tokens, or trust in one of three ways:
 - **WebMCP detection:** Reads both declarative `<form toolname="...">` / `application/webmcp+json` tools and imperative `navigator.modelContext` tools in Chrome.
 - **Built-in safety firewall:** Strips hidden DOM content, flags prompt-injection phrases, fences page and API output, blocks unsafe URL schemes and private IPs by default, and pauses high-risk clicks, consequential WebMCP tools, and risky API calls until explicitly approved.
 - **SQLite flight recorder:** Saves every session, policy, active tab, snapshot, diff, and warning locally via `sql.sqlite` (`bsqlite`) for replay and playbook compilation.
-- **Native MCP stdio server:** Exposes **8 core tools by default** (**28 total** with `--all-tools`) over newline-delimited JSON-RPC 2.0 supporting both `2025-11-25` (`initialize`) and `2026-07-28` (`server/discover`).
+- **Native MCP stdio server:** Exposes **9 core tools by default** (**30 total** with `--all-tools`) over newline-delimited JSON-RPC 2.0 supporting both `2025-11-25` (`initialize`) and `2026-07-28` (`server/discover`).
 
 ## What the agent sees
 
@@ -171,6 +174,37 @@ Per-task breakdown (`vein 0.4.0` vs `@playwright/mcp`):
 | `wikipedia_browser` | **3 / 5.84 s / \$0.0036** | 6 / 12.87 s / \$0.0048 |
 | `saucedemo_cart` *(password gate)* | **8 / 11.57 s / \$0.0053** | 10 / 13.90 s / \$0.0058 |
 | `herokuapp_login` *(password gate)* | **6 / 15.79 s / \$0.0047** | 7 / 17.63 s / \$0.0049 |
+
+### Top 1,000 Global Websites — Head-to-Head (`bench/compare_1000.py`)
+
+Tested on the exact same Google CrUX Top 1,000 Global origin list on Linux x86-64 (4 vCPU / 8 GiB): **`vein 0.5.0`** (parallel `http.Client.Reactor` Fast Lane, `batch=100`, `concurrency=50`) vs **Playwright Chromium** (`5` concurrent async tabs). Neither engine bypasses CAPTCHAs or anti-bot walls (`BOT_GATED` reported honestly).
+
+| Metric | `vein 0.5.0` (Reactor Fast Lane) | Playwright Chromium (5 tabs) |
+|---|---:|---:|
+| Total sites | 1,000 | 1,000 |
+| Wall clock | **126.55 s** (**2.71x faster**) | 342.84 s |
+| Throughput | **7.9 sites/s** | 2.92 sites/s |
+| Peak RSS RAM | **45.5 MB** (**40.65x smaller**) | 1,849.6 MB |
+| Total output chars | **481,230** (**30.85x smaller**) | 14,845,440 |
+| Est. tokens (`chars/4`) | **120,307** | 3,711,360 |
+| PASS (clean extract) | 556 | 687 |
+| JS_SHELL (flagged for Chrome) | 81 | 0 |
+| BOT_GATED (anti-bot/403/429/503) | **127** | 256 |
+| NET_ERROR (DNS/TLS/timeout/404/5xx) | 236 | 51 |
+| ENGINE_CRASH | **0** | 6 |
+| Hidden elements stripped | **276** | 0 |
+| Suspicious injection warnings | **2** | 0 |
+
+*(On a 10-site live smoke check including GitHub, Wikipedia, MDN, Rust, Go, Python, Hacker News, Cloudflare, httpbin, and example.com, `vein fetch-many --concurrency 10` finished **10/10 ok in 0.75 s**. Most `NET_ERROR` entries come from Blood `0.0.19` pre-alpha TLS edge cases; in `auto` mode, `vein open` falls back to Chrome CDP automatically on Fast Lane network/TLS errors while refusing to bypass policy blocks.)*
+
+### 2,000-Website CrUX Stress Test (`bench/scale_test.py`)
+
+Pre-Reactor stress test across the Top 2,000 CrUX Global origins (verified after fixing two multi-byte UTF-8 boundary panics):
+
+- **0 / 2,000 `ENGINE_CRASH`** (0 panics across global non-ASCII sites)
+- **1,236 / 1,236 (`100.0%`)** non-bot reachable sites extracted (`1,086 PASS`, `150 JS_SHELL`)
+- **357 `BOT_GATED`**, **407 `NET_ERROR`** (reported honestly; max excerpt `503` chars)
+- **527 sites** had hidden DOM elements stripped; **2 sites** triggered suspicious injection warnings
 
 ### 50-website live test (`bench/battle_test.py`)
 
@@ -317,7 +351,10 @@ python3 examples/demo.py --headless --fast  # quick headless check
 | `vein doctor [--json]` | Show detected browser engines, DB path, and MCP setup commands |
 | `vein chrome start\|stop [--profile NAME] [--port N] [--headed]` | Launch or stop a persistent Chrome CDP daemon manually |
 | `vein engine start\|stop [--engine chrome\|lightpanda\|blood-browser] [--profile NAME] [--port N] [--headed]` | Launch or stop a Chrome, Lightpanda, or Blood Browser CDP daemon |
-| `vein mcp [--engine chrome\|lightpanda\|blood-browser] [--profile NAME] [--block-media] [--all-tools] [--cdp URL] [--headed]` | Start the MCP stdio server (8 core tools by default; `--all-tools` lists all 28) |
+| `vein fetch-many <url1> [url2 ...] [--query Q] [--max-chars N] [--concurrency N] [--allow-private] [--json]` | Fetch, sanitize, and filter up to 200 URLs in parallel via native HTTP Reactor (`0 MB` Chrome) |
+| `vein skill list\|save\|run\|delete [name] [--domain D] [--param k=v] [--var k=v]` | Manage built-in SQLite workflow skills (0 LLM calls on replay; domain auto-hints on `open`) |
+| `vein attach [--cdp URL] [--port N] [--json]` / `vein detach` | Attach to or detach from an already-running Chrome CDP session |
+| `vein mcp [--engine chrome\|lightpanda\|blood-browser] [--profile NAME] [--block-media] [--all-tools] [--cdp URL] [--headed]` | Start the MCP stdio server (9 core tools by default; `--all-tools` lists all 30) |
 
 All session/engine commands also accept `--session ID` (default `default`), `--profile NAME` (default `default`), `--engine chrome|lightpanda|blood-browser`, `--cdp URL`, `--headed`, and `--db PATH`.
 
@@ -336,19 +373,21 @@ Add `vein` to any MCP client config:
 }
 ```
 
-### Exposed tools (8 core default / 28 total with `--all-tools`)
+### Exposed tools (9 core default / 30 total with `--all-tools`)
 
-Default `vein mcp` lists these **8 core tools** to minimize per-turn prompt tokens: `vein_open`, `vein_do`, `vein_read`, `vein_find`, `vein_screenshot`, `vein_api_call`, `vein_run_playbook`, and `vein_handoff`. Pass `--all-tools` to list all **28 tools** below (all 28 remain callable by name either way).
+Default `vein mcp` lists these **9 core tools** to minimize per-turn prompt tokens: `vein_open`, `vein_do`, `vein_read`, `vein_find`, `vein_fetch_many`, `vein_screenshot`, `vein_api_call`, `vein_skill`, and `vein_handoff`. Pass `--all-tools` to list all **30 tools** below (all 30 remain callable by name either way).
 
 | Tool | Description |
 |---|---|
-| `vein_open` | Open a URL via `auto`, `fast`, or `chrome` lane (`mode`: `compact` default, `read`, or `full`; supports `block_media`) |
+| `vein_open` | Open a URL via `auto`, `fast`, or `chrome` lane (`mode`: `compact` default, `read`, or `full`; supports `block_media`; shows saved skill hints) |
 | `vein_do` | Execute one or more batched actions (`steps=[{action,target,value,approved}]`) with `@eN`, `text:`, `role:`, and `xy:` targets |
 | `vein_read` | Read clean main-content text of the current page with pagination (`offset`, `max_chars`) |
 | `vein_find` | Search all elements (including omitted ones), discovered APIs, and main text locally (0 ms) |
+| `vein_fetch_many` | Fetch, sanitize, and filter up to 200 URLs in parallel via native Fast Lane Reactor HTTP (`0 MB` Chrome) |
 | `vein_screenshot` | Return a PNG screenshot as an MCP image block (`marks: true` draws `@eN` boxes; optionally writes to `path`) |
 | `vein_api_call` | Execute an HTTP API request inside the authenticated Chrome session with policy gating and fenced output |
-| `vein_run_playbook` | Replay a compiled playbook with 0 LLM calls (supports `block_media`), returning `needs_ai_fallback` and live map if the UI changed |
+| `vein_skill` | Built-in SQLite workflow memory (`list`, `save`, `run`, `delete`) with 0 LLM calls on replay |
+| `vein_run_playbook` | Replay a compiled playbook JSON with 0 LLM calls (supports `block_media`), returning `needs_ai_fallback` and live map if the UI changed |
 | `vein_handoff` | Take-the-Wheel human handoff (`start` opens visible Chrome on the same profile; `resume` re-attaches) |
 | `vein_map` | Return the latest compact `@eN` page map for a session |
 | `vein_diff` | Return the structural diff from the most recent step |

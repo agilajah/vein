@@ -2549,6 +2549,117 @@ pub fn cdp_is_alive(cdp_http_base: str) -> bool needs { std.sys.Net, std.sys.Clo
     }
 }
 
+@derive(std.Json, Eq, Show)
+pub struct DiscoveredBrowser {
+    pub cdp_url: str = ""
+    pub browser: str = ""
+    pub tabs_count: u64 = 0u64
+    pub source: str = ""
+}
+
+pub fn cdp_probe_browser(
+    cdp_http_base: str,
+    source: str,
+) -> Option<DiscoveredBrowser> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let base = normalize_cdp_base(cdp_http_base)
+    let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    let body_opt: Option<str> = provide { http.ClientFetch(cfg) } {
+        let req = http.ClientRequest.get("$base/json/version")
+            .with_timeout(http.ClientTimeout { connect_ms: 300, headers_ms: 400, total_ms: 500, idle_ms: 300 })
+            .with_max_response_bytes(65536)
+        match (try http.Client.execute(req)) {
+            .Ok(resp) => {
+                let txt = std.sys.decode_utf8_lossy(resp.body)
+                if txt.contains("webSocketDebuggerUrl") { .Some(txt) } else { .None }
+            }
+            .Err(_) => .None
+        }
+    }
+    let .Some(body_s) = body_opt else { return .None }
+    let cur = std.json.Cursor.new(std.bytes.of_str(body_s).view_of())
+    let b_opt: Option<str> = try { cur.field("Browser")?.as_str()? }
+    let browser_name = b_opt ?? "Chrome"
+    let tabs_opt: Option<Vec<TabInfo>> = try cdp_list_tabs(base)
+    let tabs_count = match tabs_opt {
+        .Some(ts) => ts.len()
+        .None => 0u64
+    }
+    .Some(DiscoveredBrowser {
+        cdp_url: base,
+        browser: browser_name,
+        tabs_count: tabs_count,
+        source: source.clone(),
+    })
+}
+
+pub fn discover_running_cdp(
+    explicit_port: u16,
+) -> Option<DiscoveredBrowser> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    if explicit_port > 0u16 {
+        return cdp_probe_browser("http://127.0.0.1:$explicit_port", "port:$explicit_port")
+    }
+    if std.sys.Env.var("VEIN_CDP_URL") is .Some(env_u) {
+        if !env_u.trim().is_empty() {
+            if cdp_probe_browser(env_u, "env:VEIN_CDP_URL") is .Some(found) {
+                return .Some(found)
+            }
+        }
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.is_empty() {
+        let port_files: Vec<str> = [
+            "$home/Library/Application Support/Google/Chrome/DevToolsActivePort",
+            "$home/Library/Application Support/BraveSoftware/Brave-Browser/DevToolsActivePort",
+            "$home/Library/Application Support/Chromium/DevToolsActivePort",
+            "$home/.config/google-chrome/DevToolsActivePort",
+            "$home/.config/chromium/DevToolsActivePort",
+            "$home/.config/BraveSoftware/Brave-Browser/DevToolsActivePort",
+        ]
+        for pf in port_files {
+            let exists = std.sys.Fs.exists(pf) catch { std.sys.IoError { .. } => false }
+            if exists {
+                let txt_opt: Option<str> = try std.sys.Fs.read_text(pf)
+                if txt_opt is .Some(txt) {
+                    let lines = txt.lines()
+                    if lines.len() > 0 {
+                        let p_opt: Option<u64> = try std.num.parse_u64(lines[0].trim())
+                        if p_opt is .Some(p) {
+                            if p > 0 && p <= 65535 {
+                                if cdp_probe_browser("http://127.0.0.1:$p", "DevToolsActivePort") is .Some(found) {
+                                    return .Some(found)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let common_ports: Vec<u16> = [9222u16, 9223u16, 9224u16, 9229u16]
+    for p in common_ports {
+        if cdp_probe_browser("http://127.0.0.1:$p", "scan:$p") is .Some(found) {
+            return .Some(found)
+        }
+    }
+    .None
+}
+
+pub fn resolve_attached_cdp_if_alive() -> Option<str> needs { sql.Db, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let url_opt: Option<str> = match (try get_kv("attached_cdp_url")) {
+        .Ok(o) => o
+        .Err(_) => .None
+    }
+    let .Some(u) = url_opt else { return .None }
+    let trimmed = u.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if cdp_is_alive(trimmed) {
+        return .Some(trimmed)
+    }
+    .None
+}
+
 pub fn launch_lightpanda_daemon(
     port: u16,
 ) -> u32 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { CdpError } {

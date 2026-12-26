@@ -67,6 +67,22 @@ pub fn init_schema() needs { sql.Db } fails { sql.Error } {
             session_id TEXT PRIMARY KEY,
             active_tab_id TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS vein_kv (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS vein_skills (
+            name TEXT PRIMARY KEY,
+            domain TEXT NOT NULL,
+            description TEXT NOT NULL,
+            playbook_json TEXT NOT NULL,
+            params_json TEXT NOT NULL,
+            step_count INTEGER NOT NULL,
+            run_count INTEGER NOT NULL,
+            saved_steps_total INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_vein_skills_domain ON vein_skills(domain);
     """)?
 }
 
@@ -155,6 +171,138 @@ pub fn get_active_tab_id(session_id: str) -> Option<str> needs { sql.Db } fails 
 
 pub fn set_active_tab_id(session_id: str, tab_id: str) needs { sql.Db } fails { sql.Error } {
     let _ = sql"INSERT INTO vein_session_state(session_id, active_tab_id) VALUES($session_id, $tab_id) ON CONFLICT(session_id) DO UPDATE SET active_tab_id = excluded.active_tab_id".exec()?
+}
+
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct SkillRecord {
+    pub name: str
+    pub domain: str
+    pub description: str
+    pub playbook_json: str
+    pub params_json: str
+    pub step_count: i64
+    pub run_count: i64
+    pub saved_steps_total: i64
+    pub updated_at_ms: i64
+}
+
+pub fn get_kv(key: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT value FROM vein_kv WHERE key = $key LIMIT 1".scalar_opt<str>()?
+}
+
+pub fn set_kv(key: str, value: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO vein_kv(key, value) VALUES($key, $value) ON CONFLICT(key) DO UPDATE SET value = excluded.value".exec()?
+}
+
+pub fn delete_kv(key: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM vein_kv WHERE key = $key".exec()?
+}
+
+pub fn normalize_skill_domain(url_or_host: str) -> str {
+    let trimmed = url_or_host.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let host = if trimmed.contains("://") {
+        let (_, h) = parse_url_host(trimmed)
+        ascii_lower(h)
+    } else {
+        let low = ascii_lower(trimmed)
+        let slash = low.find("/") ?? low.len()
+        let v: view str = low[0..slash]
+        v.to_owned()
+    }
+    if host.starts_with("www.") && host.len() > 4 {
+        let v: view str = host[4..host.len()]
+        return v.to_owned()
+    }
+    host
+}
+
+pub fn save_skill(
+    name: str,
+    domain: str,
+    description: str,
+    playbook_json: str,
+    params_json: str,
+    step_count: i64,
+    now_ms: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let dom = normalize_skill_domain(domain)
+    let _ = sql"""
+        INSERT INTO vein_skills(name, domain, description, playbook_json, params_json, step_count, run_count, saved_steps_total, updated_at_ms)
+        VALUES($name, $dom, $description, $playbook_json, $params_json, $step_count, 0, 0, $now_ms)
+        ON CONFLICT(name) DO UPDATE SET
+            domain = excluded.domain,
+            description = excluded.description,
+            playbook_json = excluded.playbook_json,
+            params_json = excluded.params_json,
+            step_count = excluded.step_count,
+            updated_at_ms = excluded.updated_at_ms
+    """.exec()?
+}
+
+pub fn get_skill(name: str) -> Option<SkillRecord> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT name, domain, description, playbook_json, params_json, step_count, run_count, saved_steps_total, updated_at_ms FROM vein_skills WHERE name = $name LIMIT 1".query_opt<SkillRecord>()?
+}
+
+pub fn list_skills(domain_filter: str) -> Vec<SkillRecord> needs { sql.Db } fails { sql.Error } {
+    let dom = normalize_skill_domain(domain_filter)
+    if dom.is_empty() {
+        return sql"SELECT name, domain, description, playbook_json, params_json, step_count, run_count, saved_steps_total, updated_at_ms FROM vein_skills ORDER BY run_count DESC, updated_at_ms DESC".query_as<SkillRecord>()?
+    }
+    sql"SELECT name, domain, description, playbook_json, params_json, step_count, run_count, saved_steps_total, updated_at_ms FROM vein_skills WHERE domain = $dom ORDER BY run_count DESC, updated_at_ms DESC".query_as<SkillRecord>()?
+}
+
+pub fn record_skill_run(name: str, steps_executed: i64, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE vein_skills SET run_count = run_count + 1, saved_steps_total = saved_steps_total + $steps_executed, updated_at_ms = $now_ms WHERE name = $name".exec()?
+}
+
+pub fn delete_skill(name: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let existing = get_skill(name)?
+    if existing.is_none() {
+        return false
+    }
+    let _ = sql"DELETE FROM vein_skills WHERE name = $name".exec()?
+    true
+}
+
+pub fn render_skills_list(skills: [SkillRecord]) -> str {
+    if skills.len() == 0 {
+        return "No saved skills yet. Save a recorded session with `vein skill save <name>` or `vein_skill(mode='save', name='...')`."
+    }
+    let lines: Vec<str> = []
+    lines.push("SAVED SKILLS (${skills.len()}):")
+    for sk in skills {
+        let dom_part = if sk.domain.is_empty() { "" } else { " [${sk.domain}]" }
+        let params_opt: Option<Vec<str>> = try std.json.decode<Vec<str>>(sk.params_json)
+        let p_part = match params_opt {
+            .Some(ps) => if ps.len() > 0 { " params=${std.text.join(ps, ",")}" } else { "" }
+            .None => ""
+        }
+        let desc_part = if sk.description.is_empty() { "" } else { " — ${sk.description}" }
+        lines.push("  - ${sk.name}$dom_part (${sk.step_count} steps, ${sk.run_count} runs, ${sk.saved_steps_total} steps replayed)$p_part$desc_part")
+    }
+    std.text.join(lines, "\n")
+}
+
+pub fn render_domain_skill_hint(url: str) -> str needs { sql.Db } {
+    let dom = normalize_skill_domain(url)
+    if dom.is_empty() {
+        return ""
+    }
+    let skills_opt: Option<Vec<SkillRecord>> = try list_skills(dom)
+    let .Some(skills) = skills_opt else {
+        return ""
+    }
+    if skills.len() == 0 {
+        return ""
+    }
+    let names: Vec<str> = []
+    for sk in skills {
+        names.push("${sk.name}(${sk.step_count} steps)")
+    }
+    "SAVED SKILLS FOR $dom: ${std.text.join(names, ", ")} (0-token replay via vein_skill mode=\"run\")"
 }
 
 pub fn render_replay_text(steps: [StepRecord]) -> str {

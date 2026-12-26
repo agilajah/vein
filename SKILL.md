@@ -36,7 +36,7 @@ Generic JSON config (Cursor, MCP clients):
 }
 ```
 
-By default, `vein mcp` exposes **8 core tools** to keep prompt overhead small. Pass `--all-tools` to list all **28 tools** (all 28 remain callable by name either way).
+By default, `vein mcp` exposes **9 core tools** to keep prompt overhead small. Pass `--all-tools` to list all **30 tools** (all 30 remain callable by name either way).
 
 ## Recommended Tool Loop
 
@@ -61,6 +61,10 @@ By default, `vein mcp` exposes **8 core tools** to keep prompt overhead small. P
    Supported batch actions: `click`, `hover`, `type`, `press`, `select`, `scroll`, `wait`, `back`, `forward`, `reload`, `webmcp`.
    When a batch navigates to a new URL, `vein_do` returns the new page's compact view in the same response.
 
+### Multi-URL research & saved skills
+- `vein_fetch_many(urls=[...], query="...", max_in_flight=50)` — fetches, sanitizes, and filters up to 200 URLs in parallel via native HTTP Reactor (`0 MB` Chrome).
+- `vein_skill(mode="list|save|run|delete", name="...", vars=[...])` — built-in SQLite workflow memory. `vein_open` automatically hints saved skills matching the current domain, and `run` replays them with 0 LLM calls.
+
 ### Visual grounding, APIs, and replay
 - `vein_screenshot(marks=true)` — captures a PNG with red `@eN` boxes drawn on interactive elements (removed after capture).
 - `vein_api_call(method, url, body_json)` — calls a discovered JSON endpoint inside the authenticated Chrome session.
@@ -78,10 +82,15 @@ By default, `vein mcp` exposes **8 core tools** to keep prompt overhead small. P
 
 ```sh
 vein open <url> [--lane auto|fast|chrome] [--block-media] [--text]
+vein fetch-many <url1> <url2> [--query Q] [--concurrency 50]
 vein do '[{"action":"type","target":"@e1","value":"hi"},{"action":"click","target":"text:Search"}]'
 vein read [--offset N] [--max-chars N]
 vein find <query> [--role button]
 vein screenshot [out.png] [--marks]
+vein skill save my-flow --param query=shoes
+vein skill run my-flow --var query=boots
+vein attach [--port 9222]
+vein detach
 vein compile workflow.pb.json --name my-flow --param query=shoes
 vein run workflow.pb.json --var query=boots
 vein doctor

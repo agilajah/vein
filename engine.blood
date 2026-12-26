@@ -577,7 +577,38 @@ pub fn open_url_warm(
         }
     } else {
         match (try fast_fetch_page_with_policy(url, pol, ts)) {
-            .Err(e) => (.Err(e.message), move warm_cdp)
+            .Err(e) => {
+                if lane_mode == "auto" && !e.message.contains("blocked by policy") {
+                    let esc_cdp: Option<str> = match cdp_opts.cdp_url {
+                        .Some(u) => .Some(u.clone())
+                        .None => {
+                            if cdp_opts.auto_start {
+                                match (try resolve_or_autostart_cdp_engine(.None, cdp_opts.engine, cdp_opts.profile, cdp_opts.headed)) {
+                                    .Ok(u) => .Some(u)
+                                    .Err(_) => .None
+                                }
+                            } else {
+                                .None
+                            }
+                        }
+                    }
+                    match esc_cdp {
+                        .Some(cdp_base) => {
+                            let (r, w) = cdp_open_with_retry(cdp_base, pref_tab, url, cdp_opts.block_media, ts, move warm_cdp)
+                            match r {
+                                .Ok(cs) => {
+                                    cs.warnings.push("fast lane failed (${e.message}); auto-escalated to chrome")
+                                    (.Ok(move cs), move w)
+                                }
+                                .Err(_) => (.Err(e.message), move w)
+                            }
+                        }
+                        .None => (.Err(e.message), move warm_cdp)
+                    }
+                } else {
+                    (.Err(e.message), move warm_cdp)
+                }
+            }
             .Ok(fast_snap) => {
                 if lane_mode == "auto" && fast_snap.needs_js_hint {
                     let esc_cdp: Option<str> = match cdp_opts.cdp_url {

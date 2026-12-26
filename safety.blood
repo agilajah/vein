@@ -288,6 +288,18 @@ priv fn matches_ascii_ci_at(s: str, pos: u64, pat: str) -> bool {
     true
 }
 
+priv fn matches_ascii_exact_at(s: str, pos: u64, pat: str) -> bool {
+    if pos + pat.len() > s.len() {
+        return false
+    }
+    for k in 0..pat.len() {
+        if s.byte(pos + k) != pat.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
 priv fn is_word_boundary_before(s: str, pos: u64) -> bool {
     if pos == 0 {
         return true
@@ -342,11 +354,8 @@ pub fn redact_secrets(text: str) -> (str, u64) {
                 sk_pfx_len = 8
             } else if i + 4 <= n && text.byte(i) == 'g' && text.byte(i + 1) == 'h' && text.byte(i + 2) == 'p' && text.byte(i + 3) == '_' {
                 sk_pfx_len = 4
-            } else if i + 11 <= n {
-                let maybe: view str = text[i..(i + 11)]
-                if maybe == "github_pat_" {
-                    sk_pfx_len = 11
-                }
+            } else if matches_ascii_exact_at(text, i, "github_pat_") {
+                sk_pfx_len = 11
             }
             if sk_pfx_len > 0 {
                 let start = i + sk_pfx_len

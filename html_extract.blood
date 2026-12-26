@@ -521,13 +521,10 @@ pub fn extract_snapshot(url: str, html: str, lane: str, now_ms: i64) -> PageSnap
 
     while i < n {
         if html.byte(i) == '<' {
-            if i + 4 <= n {
-                let c4: view str = html[i..(i + 4)]
-                if c4 == "<!--" {
-                    let end_c = html.find_from("-->", i + 4) ?? n
-                    i = if end_c < n { end_c + 3 } else { n }
-                    continue
-                }
+            if i + 4 <= n && html.byte(i + 1) == '!' && html.byte(i + 2) == '-' && html.byte(i + 3) == '-' {
+                let end_c = html.find_from("-->", i + 4) ?? n
+                i = if end_c < n { end_c + 3 } else { n }
+                continue
             }
             let gt = html.find_from(">", i + 1) ?? n
             if gt >= n {

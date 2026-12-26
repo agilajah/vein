@@ -39,12 +39,13 @@ test "mcp server handles initialize, tools/list, and tools/call end to end" {
             && r.contains("vein_do")
             && r.contains("vein_read")
             && r.contains("vein_find")
+            && r.contains("vein_fetch_many")
             && r.contains("vein_screenshot")
             && r.contains("vein_api_call")
-            && r.contains("vein_run_playbook")
+            && r.contains("vein_skill")
             && r.contains("vein_handoff")
             && !r.contains("vein_tab_close")
-            && r.split("\"inputSchema\"").len() == 9
+            && r.split("\"inputSchema\"").len() == 10
 
         let all_opts = McpServerOpts { all_tools: true }
         let (all_list_reply, nw_all) = handle_mcp_line_warm("{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/list\",\"params\":{}}", all_opts, .None)
@@ -54,6 +55,8 @@ test "mcp server handles initialize, tools/list, and tools/call end to end" {
             && r.contains("vein_do")
             && r.contains("vein_read")
             && r.contains("vein_find")
+            && r.contains("vein_fetch_many")
+            && r.contains("vein_skill")
             && r.contains("vein_act")
             && r.contains("vein_scroll")
             && r.contains("vein_wait")
@@ -77,12 +80,12 @@ test "mcp server handles initialize, tools/list, and tools/call end to end" {
             && r.contains("\"block_media\"")
             && r.contains("hover")
             && r.contains("vein_replay")
-            && r.split("\"inputSchema\"").len() == 29
+            && r.split("\"inputSchema\"").len() == 31
 
         let tools_json = mcp_tools_list_json()
         assert tools_json.contains("vein_navigate") && tools_json.contains("vein_cookies")
         let count_parts = tools_json.split("\"inputSchema\"")
-        assert count_parts.len() == 29
+        assert count_parts.len() == 31
 
         let disc_reply = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"server/discover\",\"params\":{}}", .None)
         assert disc_reply is .Some(r)
@@ -91,7 +94,9 @@ test "mcp server handles initialize, tools/list, and tools/call end to end" {
             && r.contains("vein_do")
             && r.contains("vein_read")
             && r.contains("vein_find")
-            && r.split("\"inputSchema\"").len() == 9
+            && r.contains("vein_fetch_many")
+            && r.contains("vein_skill")
+            && r.split("\"inputSchema\"").len() == 10
 
         let (disc_all_reply, nw_da) = handle_mcp_line_warm("{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"server/discover\",\"params\":{}}", all_opts, .None)
         close_optional_cdp(move nw_da)
@@ -128,6 +133,21 @@ test "mcp server handles initialize, tools/list, and tools/call end to end" {
 
         let do_block_reply = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":47,\"method\":\"tools/call\",\"params\":{\"name\":\"vein_do\",\"arguments\":{\"session_id\":\"m1\",\"steps\":[{\"action\":\"click\",\"target\":\"text:Delete Data\"}]}}}", .None)
         assert do_block_reply is .Some(r) && r.contains("needs_approval") && r.contains("\"isError\":true")
+
+        let fm_reply = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":48,\"method\":\"tools/call\",\"params\":{\"name\":\"vein_fetch_many\",\"arguments\":{\"urls\":[\"https://example.com/\",\"http://169.254.169.254/\"],\"query\":\"Next\"}}}", .None)
+        assert fm_reply is .Some(r) && r.contains("FETCHED 1/2 URLs") && r.contains("[denied]")
+
+        let sk_save = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":49,\"method\":\"tools/call\",\"params\":{\"name\":\"vein_skill\",\"arguments\":{\"session_id\":\"m1\",\"mode\":\"save\",\"name\":\"portal-flow\"}}}", .None)
+        assert sk_save is .Some(r) && r.contains("saved skill 'portal-flow'")
+
+        let open_hint = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":50,\"method\":\"tools/call\",\"params\":{\"name\":\"vein_open\",\"arguments\":{\"url\":\"https://example.com/\",\"session_id\":\"m_hint\"}}}", .None)
+        assert open_hint is .Some(r) && r.contains("SAVED SKILLS FOR example.com") && r.contains("portal-flow")
+
+        let sk_list = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":51,\"method\":\"tools/call\",\"params\":{\"name\":\"vein_skill\",\"arguments\":{\"mode\":\"list\"}}}", .None)
+        assert sk_list is .Some(r) && r.contains("portal-flow")
+
+        let sk_del = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":52,\"method\":\"tools/call\",\"params\":{\"name\":\"vein_skill\",\"arguments\":{\"mode\":\"delete\",\"name\":\"portal-flow\"}}}", .None)
+        assert sk_del is .Some(r) && r.contains("deleted skill 'portal-flow'")
 
         let cons_reply = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":40,\"method\":\"tools/call\",\"params\":{\"name\":\"vein_console\",\"arguments\":{\"session_id\":\"m1\"}}}", .None)
         assert cons_reply is .Some(r) && r.contains("[]") && r.contains("\"isError\":false")
