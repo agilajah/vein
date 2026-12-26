@@ -148,6 +148,8 @@ pub fn normalize_engine_name(raw: str) -> str {
     let low = ascii_lower(raw.trim())
     if low == "lightpanda" || low == "lp" {
         "lightpanda"
+    } else if low == "blood-browser" || low == "bloodbrowser" || low == "bb" {
+        "blood-browser"
     } else {
         "chrome"
     }
@@ -155,8 +157,11 @@ pub fn normalize_engine_name(raw: str) -> str {
 
 pub fn engine_default_port(engine: str, profile: str) -> u16 {
     let base = profile_default_port(profile)
-    if normalize_engine_name(engine) == "lightpanda" {
+    let eng = normalize_engine_name(engine)
+    if eng == "lightpanda" {
         base + 100u16
+    } else if eng == "blood-browser" {
+        base + 200u16
     } else {
         base
     }
@@ -1386,6 +1391,29 @@ pub fn find_lightpanda_binary() -> Option<str> needs { std.sys.Env, std.sys.Fs }
     .None
 }
 
+pub fn find_blood_browser_binary() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("VEIN_BLOOD_BROWSER_BIN") is .Some(env_bin) {
+        if !env_bin.is_empty() && (std.sys.Fs.exists(env_bin) ?? false) {
+            return .Some(env_bin)
+        }
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let candidates: Vec<str> = [
+        "/opt/homebrew/bin/blood-browser",
+        "/usr/local/bin/blood-browser",
+        "/usr/bin/blood-browser",
+    ]
+    if !home.is_empty() {
+        candidates.push("$home/.local/bin/blood-browser")
+    }
+    for path in candidates {
+        if (std.sys.Fs.exists(path) ?? false) {
+            return .Some(path.clone())
+        }
+    }
+    .None
+}
+
 priv fn cdp_send_and_wait_scoped(
     mut ws: http.WsConn,
     id: u64,
@@ -2205,6 +2233,145 @@ pub fn cdp_session_screenshot_b64(
     extract_screenshot_b64(resp)?
 }
 
+pub fn cdp_session_screenshot_marks_b64(
+    mut s: CdpSession,
+    elements: [ElementRef],
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { CdpError } {
+    let items: Vec<str> = []
+    for el in elements {
+        if items.len() >= 120 {
+            break
+        }
+        if el.selector.starts_with("oopif::") {
+            continue
+        }
+        items.push("{\"ref\":\"${escape_json_str(el.ref_id)}\",\"sel\":\"${escape_json_str(el.selector)}\"}")
+    }
+    let items_json = "[${std.text.join(items, ",")}]"
+    let helper = cdp_resolve_sel_helper_js()
+    let draw_js = """
+    (() => {
+      try {
+        const old = document.getElementById('__vein-som-overlay');
+        if (old) old.remove();
+        $helper
+        const items = $items_json;
+        const root = document.createElement('div');
+        root.id = '__vein-som-overlay';
+        root.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;margin:0;padding:0;';
+        let count = 0;
+        for (const it of items) {
+          const res = resolveSelWithOffset(it.sel);
+          if (!res || !res.el) continue;
+          const r = res.el.getBoundingClientRect();
+          const x = Math.round(res.offX + r.left);
+          const y = Math.round(res.offY + r.top);
+          const w = Math.round(r.width);
+          const h = Math.round(r.height);
+          if (w <= 0 || h <= 0) continue;
+          if (x + w < 0 || y + h < 0 || x > window.innerWidth || y > window.innerHeight) continue;
+          const box = document.createElement('div');
+          box.style.cssText = 'position:fixed;left:' + x + 'px;top:' + y + 'px;width:' + w + 'px;height:' + h + 'px;border:2px solid #DC2626;border-radius:3px;box-sizing:border-box;background:rgba(220,38,38,0.06);';
+          const tag = document.createElement('span');
+          tag.textContent = it.ref;
+          const ty = y >= 16 ? -16 : 0;
+          tag.style.cssText = 'position:absolute;left:-2px;top:' + ty + 'px;background:#DC2626;color:#FFFFFF;font:700 10px/14px ui-monospace,SFMono-Regular,Menlo,monospace;padding:1px 4px;border-radius:2px;white-space:nowrap;box-shadow:0 1px 2px rgba(0,0,0,0.45);';
+          box.appendChild(tag);
+          root.appendChild(box);
+          count++;
+        }
+        (document.documentElement || document.body).appendChild(root);
+        return String(count);
+      } catch (e) {
+        return '0';
+      }
+    })()
+    """
+    let _ = try cdp_eval_string_scoped(mut s.ws, mut s.next_id, s.session_id, draw_js)
+    let id = s.next_id
+    s.next_id += 1
+    let cap_res = try cdp_send_and_wait_scoped(mut s.ws, id, s.session_id, "Page.captureScreenshot", "{\"format\":\"png\"}", 15_000)
+    let _ = try cdp_eval_string_scoped(mut s.ws, mut s.next_id, s.session_id, "(() => { const o = document.getElementById('__vein-som-overlay'); if (o) o.remove(); return 'ok'; })()")
+    let resp = cap_res?
+    extract_screenshot_b64(resp)?
+}
+
+pub fn cdp_session_set_block_media(
+    mut s: CdpSession,
+    enabled: bool,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let en_id = s.next_id
+    s.next_id += 1
+    let _ = try cdp_send_and_wait_scoped(mut s.ws, en_id, s.session_id, "Network.enable", "{}", 5_000)
+    let id = s.next_id
+    s.next_id += 1
+    let params = if enabled {
+        "{\"urls\":[\"*.png\",\"*.jpg\",\"*.jpeg\",\"*.gif\",\"*.webp\",\"*.avif\",\"*.ico\",\"*.woff\",\"*.woff2\",\"*.ttf\",\"*.otf\",\"*.mp4\",\"*.webm\",\"*google-analytics.com*\",\"*googletagmanager.com*\",\"*doubleclick.net*\",\"*hotjar.com*\",\"*segment.io*\"]}"
+    } else {
+        "{\"urls\":[]}"
+    }
+    let _ = try cdp_send_and_wait_scoped(mut s.ws, id, s.session_id, "Network.setBlockedURLs", params, 5_000)
+}
+
+pub fn cdp_session_get_cookies_json(
+    mut s: CdpSession,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { CdpError } {
+    let id = s.next_id
+    s.next_id += 1
+    let resp = cdp_send_and_wait_scoped(mut s.ws, id, s.session_id, "Network.getAllCookies", "{}", 5_000)?
+    let cur = std.json.Cursor.new(std.bytes.of_str(resp).view_of())
+    let raw_opt: Option<[u8]> = try { cur.field("result")?.field("cookies")?.raw()? }
+    match raw_opt {
+        .Some(bs) => std.text.from_utf8_slice(bs) ?? "[]"
+        .None => "[]"
+    }
+}
+
+pub fn cdp_session_set_cookies_json(
+    mut s: CdpSession,
+    cookies_json: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { CdpError } {
+    let trimmed = cookies_json.trim()
+    if !trimmed.starts_with("[") {
+        fail CdpError { message: "cookies JSON must be a JSON array of cookie objects" }
+    }
+    let en_id = s.next_id
+    s.next_id += 1
+    let _ = try cdp_send_and_wait_scoped(mut s.ws, en_id, s.session_id, "Network.enable", "{}", 5_000)
+    let id = s.next_id
+    s.next_id += 1
+    let params = "{\"cookies\":$trimmed}"
+    let _ = cdp_send_and_wait_scoped(mut s.ws, id, s.session_id, "Network.setCookies", params, 10_000)?
+}
+
+pub fn cdp_session_navigate_and_snapshot(
+    mut s: CdpSession,
+    direction: str,
+    now_ms: i64,
+) -> (str, PageSnapshot) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { CdpError } {
+    let dir = ascii_lower(direction.trim())
+    if dir == "reload" {
+        let id = s.next_id
+        s.next_id += 1
+        let _ = cdp_send_and_wait_scoped(mut s.ws, id, s.session_id, "Page.reload", "{}", 15_000)?
+        std.sys.Clock.sleep(std.time.millis(15))
+        cdp_wait_ready_fast_scoped(mut s.ws, mut s.next_id, s.session_id, true)
+        let snap = cdp_snapshot_with_oopifs(mut s, now_ms)?
+        return ("reloaded ${snap.url}", move snap)
+    }
+    if dir != "back" && dir != "forward" {
+        fail CdpError { message: "invalid navigation direction '$direction' (expected back, forward, or reload)" }
+    }
+    let before_url_opt: Option<str> = try cdp_eval_string_scoped(mut s.ws, mut s.next_id, s.session_id, "location.href")
+    let before_url = before_url_opt ?? ""
+    let js = if dir == "back" { "history.back(); 'ok'" } else { "history.forward(); 'ok'" }
+    let _ = cdp_eval_string_scoped(mut s.ws, mut s.next_id, s.session_id, js)?
+    cdp_wait_after_click_scoped(mut s.ws, mut s.next_id, s.session_id, true, before_url)
+    cdp_wait_ready_fast_scoped(mut s.ws, mut s.next_id, s.session_id, false)
+    let snap = cdp_snapshot_with_oopifs(mut s, now_ms)?
+    ("navigated $dir -> ${snap.url}", move snap)
+}
+
 pub fn cdp_session_api_call(
     mut s: CdpSession,
     method: str,
@@ -2382,6 +2549,56 @@ pub fn launch_lightpanda_daemon(
     fail CdpError { message: "Lightpanda started (pid $pid) but CDP did not respond at $base/json/version within 5s" }
 }
 
+pub fn launch_blood_browser_daemon(
+    port: u16,
+) -> u32 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { CdpError } {
+    let bin_opt = find_blood_browser_binary()
+    let .Some(bin) = bin_opt else { fail CdpError { message: "No blood-browser binary found. Install blood-browser, set VEIN_BLOOD_BROWSER_BIN, or pass --cdp URL." } }
+    let args: Vec<str> = [
+        "serve",
+        "--cdp",
+        "--port",
+        "$port",
+    ]
+    let cmd = std.sys.Command {
+        program: bin,
+        args: move args,
+        cwd: "",
+        stdout: .Null,
+        stderr: .Null,
+        timeout_ns: 0,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: false,
+        detached: true,
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        err => fail CdpError { message: "failed to spawn blood-browser: ${err.path}" }
+    }
+    let detach_res = std.sys.IoChild.detach(move child)
+    let pid = match move detach_res {
+        .Ok(p) => p
+        .Err(std.sys.IoDetachError { child: ch, error: _ }) => {
+            std.sys.IoChild.abort(move ch)
+            fail CdpError { message: "failed to detach blood-browser process" }
+        }
+    }
+    let base = "http://127.0.0.1:$port"
+    for _ in 0..25 {
+        if cdp_is_alive(base) {
+            return pid
+        }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+    fail CdpError { message: "blood-browser started (pid $pid) but CDP did not respond at $base/json/version within 5s" }
+}
+
 pub fn resolve_or_autostart_cdp_engine(
     explicit_cdp: Option<str>,
     engine: str,
@@ -2420,6 +2637,10 @@ pub fn resolve_or_autostart_cdp_engine(
     }
     if eng == "lightpanda" {
         let _ = launch_lightpanda_daemon(port)?
+        return base
+    }
+    if eng == "blood-browser" {
+        let _ = launch_blood_browser_daemon(port)?
         return base
     }
     let home = std.sys.Env.var("HOME") ?? "/tmp"

@@ -211,38 +211,57 @@ pub fn compile_steps_to_playbook(
     }
 }
 
-pub fn resolve_playbook_element(snap: PageSnapshot, step: PlaybookStep) -> Option<ElementRef> {
+pub fn resolve_playbook_element_with_reason(snap: PageSnapshot, step: PlaybookStep) -> (Option<ElementRef>, str) {
     let has_stable_sel = !step.selector.is_empty()
         && !step.selector.contains("data-vein-idx")
         && !step.selector.contains(":nth-of-type")
     if has_stable_sel {
         for el in snap.elements {
             if el.selector == step.selector {
-                return .Some(el.clone())
+                return (.Some(el.clone()), "selector")
             }
         }
     }
     if !step.fallback_role.is_empty() && !step.fallback_name.is_empty() {
         for el in snap.elements {
             if el.role == step.fallback_role && el.name == step.fallback_name {
-                return .Some(el.clone())
+                return (.Some(el.clone()), "healed:role+name")
             }
         }
         let name_low = ascii_lower(step.fallback_name)
         for el in snap.elements {
             if el.role == step.fallback_role && ascii_lower(el.name) == name_low {
-                return .Some(el.clone())
+                return (.Some(el.clone()), "healed:role+name_ci")
+            }
+        }
+        if step.fallback_name.len() >= 3 {
+            for el in snap.elements {
+                if el.role == step.fallback_role && ascii_lower(el.name).contains(name_low) {
+                    return (.Some(el.clone()), "healed:name_contains")
+                }
+            }
+        }
+        if step.fallback_role == "button" || step.fallback_role == "link" {
+            for el in snap.elements {
+                if (el.role == "button" || el.role == "link") && ascii_lower(el.name) == name_low {
+                    return (.Some(el.clone()), "healed:role_swap")
+                }
             }
         }
     }
     if !step.selector.is_empty() {
         for el in snap.elements {
             if el.selector == step.selector {
-                return .Some(el.clone())
+                return (.Some(el.clone()), "selector_unstable")
             }
         }
     }
-    .None
+    (.None, "")
+}
+
+pub fn resolve_playbook_element(snap: PageSnapshot, step: PlaybookStep) -> Option<ElementRef> {
+    let (el_opt, _) = resolve_playbook_element_with_reason(snap, step)
+    el_opt
 }
 
 priv fn step_needs_chrome(act: str) -> bool {
@@ -338,6 +357,7 @@ pub fn run_playbook_warm(
             }
         }
 
+        let match_note = ""
         let step_res: ActionResult = if act == "open" {
             let open_opts = OpenCdpOpts {
                 cdp_url: eff_cdp,
@@ -345,6 +365,7 @@ pub fn run_playbook_warm(
                 profile: cdp_opts.profile.clone(),
                 headed: cdp_opts.headed,
                 engine: cdp_opts.engine.clone(),
+                block_media: cdp_opts.block_media,
             }
             let (r, nw) = open_url_warm(session_id, sub_url, pb.lane, open_opts, allow_private_override, false, move cur_warm)
             cur_warm = move nw
@@ -452,7 +473,8 @@ pub fn run_playbook_warm(
                     value: sub_val.clone(),
                     approved: raw_step.approved,
                 }
-                match resolve_playbook_element(cur_snap.clone(), match_step) {
+                let (el_opt, heal_reason) = resolve_playbook_element_with_reason(cur_snap.clone(), match_step)
+                match el_opt {
                     .None => {
                         let elapsed = now_millis() - start_ms
                         return (PlaybookRunResult {
@@ -471,6 +493,9 @@ pub fn run_playbook_warm(
                         }, move cur_warm)
                     }
                     .Some(el) => {
+                        if heal_reason.starts_with("healed:") {
+                            match_note = " [$heal_reason]"
+                        }
                         let (r, nw) = if act == "upload" {
                             upload_file_warm(session_id, el.ref_id, sub_val, approved, eff_cdp, move cur_warm)
                         } else {
@@ -523,7 +548,7 @@ pub fn run_playbook_warm(
             }, move cur_warm)
         }
         completed += 1
-        logs.push("#$step_num $act -> ok (${step_res.url})")
+        logs.push("#$step_num $act -> ok (${step_res.url})$match_note")
     }
 
     let (fu, ft, fm) = capture_final_snapshot_info(session_id)

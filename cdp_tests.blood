@@ -136,12 +136,17 @@ test "scoped cdp commands, sessionId extraction, and engine port helpers work" {
 
     assert normalize_engine_name("lightpanda") == "lightpanda"
     assert normalize_engine_name(" LP ") == "lightpanda"
+    assert normalize_engine_name("blood-browser") == "blood-browser"
+    assert normalize_engine_name("bloodbrowser") == "blood-browser"
+    assert normalize_engine_name("bb") == "blood-browser"
     assert normalize_engine_name("chrome") == "chrome"
     assert normalize_engine_name("") == "chrome"
 
     assert engine_default_port("chrome", "default") == 9222u16
     assert engine_default_port("lightpanda", "default") == 9322u16
     assert engine_default_port("lightpanda", "work") == profile_default_port("work") + 100u16
+    assert engine_default_port("blood-browser", "default") == 9422u16
+    assert engine_default_port("blood-browser", "work") == profile_default_port("work") + 200u16
 }
 
 test "xy, oopif, objectId, contenteditable, and iframe helpers work" {

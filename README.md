@@ -22,7 +22,11 @@ Most agent browsers waste time, tokens, or trust in one of three ways:
 
 `vein` compiles to a single native binary and solves all three:
 
-- **3-tier auto-fallback (`fast` → `lightpanda` → `chrome`):** Reads simple pages over native HTTP (`fast` lane, ~11.5 ms, 0 MB Chrome RAM), optionally drives [Lightpanda](https://lightpanda.io) (`--engine lightpanda` / `VEIN_ENGINE=lightpanda`), and automatically escalates to real Chrome if a page needs JS or Lightpanda fails.
+- **3-tier auto-fallback (`fast` -> `lightpanda` / `blood-browser` -> `chrome`):** Reads simple pages over native HTTP (`fast` lane, ~11.5 ms, 0 MB Chrome RAM), optionally drives [Lightpanda](https://lightpanda.io) (`--engine lightpanda`) or Blood Browser (`--engine blood-browser`), and automatically escalates to real Chrome when a page needs JS or the alternate engine fails.
+- **Set-of-Mark visual grounding (`--marks`):** Captures PNG screenshots with red `#DC2626` boxes and `@eN` labels drawn on every interactive element, then removes the overlay so the page stays untouched (`vein screenshot --marks`, or `marks: true` in MCP `vein_screenshot`).
+- **Media and tracker blocking (`--block-media`):** Drops images, fonts, video, and common analytics scripts through CDP `Network.setBlockedURLs` so pages load faster and lighter.
+- **Self-healing playbooks:** Replays compiled JSON workflows with 0 LLM calls. If a saved selector breaks after a UI update, it tries `role+name`, case-insensitive `role+name`, `name_contains`, and `button`/`link` swaps before handing control back with `needs_ai_fallback`.
+- **Cookies, history, and health check:** Export or import cookies as JSON (`vein cookies export|import`), navigate browser history (`vein back | forward | reload`), and check detected browsers and MCP setup (`vein doctor`).
 - **Real browser input (`isTrusted: true`):** Dispatches genuine CDP mouse and keyboard events (`Input.dispatchMouseEvent`, `Input.dispatchKeyEvent`, `Input.insertText`) for `click`, `hover`, `drag`, `type`, `press` (including modifier shortcuts like `Shift+Tab`, `Cmd+A`, `Ctrl+K`), and coordinate clicks (`--xy X,Y` for `<canvas>` and closed Shadow DOM). Includes `[contenteditable]` rich-text editors and automatic navigation settle waits on link/form clicks.
 - **Same-origin & cross-origin `<iframe>` support:** Walks same-origin iframes (`path::frame:...`), Open Shadow DOM (`shadow::...`), and cross-origin OOPIFs (`oopif::<targetId>`) and exposes their controls as normal `@eN` refs.
 - **Multi-file uploads, downloads & console logs:** Attaches one or more local files via `DOM.setFileInputFiles` (`vein upload`), routes downloads into the active profile's folder (`vein downloads`), and captures `console.log`/`warn`/`error` plus uncaught JS errors (`vein console --errors-only`).
@@ -36,7 +40,7 @@ Most agent browsers waste time, tokens, or trust in one of three ways:
 - **WebMCP detection:** Reads both declarative `<form toolname="...">` / `application/webmcp+json` tools and imperative `navigator.modelContext` tools in Chrome.
 - **Built-in safety firewall:** Strips hidden DOM content, flags prompt-injection phrases, fences page and API output, blocks unsafe URL schemes and private IPs by default, and pauses high-risk clicks, consequential WebMCP tools, and risky API calls until explicitly approved.
 - **SQLite flight recorder:** Saves every session, policy, active tab, snapshot, diff, and warning locally via `sql.sqlite` (`bsqlite`) for replay and playbook compilation.
-- **Native MCP stdio server:** Exposes **23 tools** over newline-delimited JSON-RPC 2.0 supporting both `2025-11-25` (`initialize`) and `2026-07-28` (`server/discover`).
+- **Native MCP stdio server:** Exposes **25 tools** over newline-delimited JSON-RPC 2.0 supporting both `2025-11-25` (`initialize`) and `2026-07-28` (`server/discover`).
 
 ## What the agent sees
 
@@ -236,13 +240,23 @@ blood check
 blood build vein.main --release -o ./vein
 ```
 
+## Interactive demo
+
+Run the 3-act demo (prompt-injection firewall and approval gate, `--marks` screenshot, and self-healing playbook replay plus secret redaction) against a local test app:
+
+```sh
+python3 examples/demo.py                    # visible Chrome, paced for recording
+python3 examples/demo.py --headless --fast  # quick headless check
+```
+
 ## CLI
 
 | Command | Purpose |
 |---|---|
-| `vein open <url> [--lane auto\|fast\|chrome] [--text] [--allow-private] [--json]` | Open a page (auto-escalates SPAs to CDP) and print its `@eN` map |
+| `vein open <url> [--lane auto\|fast\|chrome] [--block-media] [--text] [--allow-private] [--json]` | Open a page (auto-escalates SPAs to CDP) and print its `@eN` map |
 | `vein map [--text] [--json]` | Print the latest active page map |
 | `vein diff [--json]` | Print the structural diff from the last step |
+| `vein back \| forward \| reload [--json]` | Navigate browser history or reload the active tab |
 | `vein click <@eN> \| --xy X,Y [--approve] [--json]` | Real browser click (`isTrusted: true`) on a ref, shadow DOM, iframe/OOPIF, or canvas coordinates |
 | `vein hover <@eN> \| --xy X,Y [--json]` | Real mouse hover (`isTrusted: true`) to trigger menus/tooltips |
 | `vein drag <from> <to> [--approve] [--json]` | Real mouse drag-and-drop between refs or `xy:X,Y` coordinates |
@@ -250,27 +264,29 @@ blood build vein.main --release -o ./vein
 | `vein upload <@eN> <FILE1> [FILE2 ...] [--approve] [--json]` | Attach one or more local files to `<input type="file">` via `DOM.setFileInputFiles` |
 | `vein console [--errors-only] [--json]` | Show captured browser console messages, warnings, and uncaught JS errors |
 | `vein downloads [--profile NAME] [--json]` | List completed downloads saved in the active profile's download directory |
+| `vein cookies export [PATH] \| import <PATH>` | Export cookies as JSON or import a cookie JSON array into the active session |
 | `vein select <@eN> <option> [--approve] [--json]` | Choose an option in a `<select>` dropdown by value or label |
 | `vein scroll [down\|up\|top\|bottom] [--px N] [--json]` | Scroll the active page and return the diff |
 | `vein press <key-combo> [@eN] [--approve]` | Dispatch a key or modifier shortcut (`Enter`, `Shift+Tab`, `Cmd+A`, `Ctrl+K`) |
 | `vein wait <selector-or-text> [--timeout MS] [--json]` | Wait for delayed JS elements or text (including open Shadow DOM) |
-| `vein screenshot [OUT_PATH]` | Capture a PNG screenshot of the active tab |
+| `vein screenshot [OUT_PATH] [--marks]` | Capture a PNG screenshot (`--marks` overlays `@eN` boxes) |
 | `vein tabs [--json]` | List open tabs (`*` marks the session's active tab) |
 | `vein tab new [url] \| switch <tab_id> \| close <tab_id>` | Open, switch, or close tabs (supports ID prefix) |
 | `vein webmcp [call <tool> <json_args>] [--approve]` | List or call detected WebMCP tools |
 | `vein apis [--json]` | List JSON/XHR/fetch APIs discovered while browsing the active page |
 | `vein api call <METHOD> <URL> [BODY_JSON] [--approve] [--json]` | Call an API directly inside the authenticated Chrome session |
 | `vein compile [OUT_PATH] [--name NAME] [--param key=literal]` | Compile session history into a 0-token replayable playbook JSON |
-| `vein run <PLAYBOOK_PATH> [--var key=val] [--allow-private] [--approve] [--json]` | Replay a compiled playbook deterministically (falls back to AI on change) |
+| `vein run <PLAYBOOK_PATH> [--block-media] [--var key=val] [--allow-private] [--approve] [--json]` | Replay a compiled playbook deterministically with self-healing (falls back to AI on change) |
 | `vein handoff [start\|resume] [--reason TEXT] [--wait] [--headless] [--json]` | Pop open visible Chrome for 2FA/logins and resume back into the session |
 | `vein policy [--read-only] [--allow-domain D] [--block-domain D] [--allow-private]` | View or update session policy rules |
 | `vein replay [--step N]` | Inspect recorded steps or one snapshot from SQLite |
 | `vein sessions` | List recorded sessions |
-| `vein chrome start [--profile NAME] [--port N] [--headed]` | Launch a persistent Chrome CDP daemon manually |
-| `vein engine start [--engine chrome\|lightpanda] [--profile NAME] [--port N] [--headed]` | Launch a Chrome or Lightpanda CDP daemon |
-| `vein mcp [--engine chrome\|lightpanda] [--profile NAME] [--cdp URL] [--headed]` | Start the MCP stdio server (warm WS + lazy auto-start) |
+| `vein doctor [--json]` | Show detected browser engines, DB path, and MCP setup commands |
+| `vein chrome start\|stop [--profile NAME] [--port N] [--headed]` | Launch or stop a persistent Chrome CDP daemon manually |
+| `vein engine start\|stop [--engine chrome\|lightpanda\|blood-browser] [--profile NAME] [--port N] [--headed]` | Launch or stop a Chrome, Lightpanda, or Blood Browser CDP daemon |
+| `vein mcp [--engine chrome\|lightpanda\|blood-browser] [--profile NAME] [--block-media] [--cdp URL] [--headed]` | Start the MCP stdio server (warm WS + lazy auto-start) |
 
-All session/engine commands also accept `--session ID` (default `default`), `--profile NAME` (default `default`), `--engine chrome|lightpanda`, `--cdp URL`, `--headed`, and `--db PATH`.
+All session/engine commands also accept `--session ID` (default `default`), `--profile NAME` (default `default`), `--engine chrome|lightpanda|blood-browser`, `--cdp URL`, `--headed`, and `--db PATH`.
 
 ## MCP server
 
@@ -287,11 +303,11 @@ Add `vein` to any MCP client config:
 }
 ```
 
-### Exposed tools (23)
+### Exposed tools (25)
 
 | Tool | Description |
 |---|---|
-| `vein_open` | Open a URL via `auto`, `fast`, or `chrome` lane (auto-escalates SPAs) with safety filtering and `@eN` map |
+| `vein_open` | Open a URL via `auto`, `fast`, or `chrome` lane (auto-escalates SPAs, supports `block_media`) with safety filtering and `@eN` map |
 | `vein_map` | Return the latest compact `@eN` page map for a session |
 | `vein_diff` | Return the structural diff from the most recent step |
 | `vein_act` | Run `click`, `hover`, `type`, `press` (supports `Shift+Tab`, `Cmd+A`, `Ctrl+K`), `select`, or `webmcp` (`xy:X,Y`) |
@@ -299,9 +315,11 @@ Add `vein` to any MCP client config:
 | `vein_upload` | Attach one or more local files (`path` or `paths`) to `<input type="file">` via `DOM.setFileInputFiles` |
 | `vein_console` | Return captured browser console messages, warnings, and uncaught JS errors (`errors_only` filter) |
 | `vein_downloads` | List completed downloads saved in the active profile's download directory |
+| `vein_navigate` | Navigate `back`, `forward`, or `reload` on the active tab and return the diff |
+| `vein_cookies` | Export cookies as JSON or import a cookie JSON array (respects read-only mode on import) |
 | `vein_scroll` | Scroll the active page `down`, `up`, `top`, or `bottom` |
 | `vein_wait` | Wait for a CSS selector or text string to appear (including open Shadow DOM) |
-| `vein_screenshot` | Return a PNG screenshot as an MCP image block (optionally writes to `path`) |
+| `vein_screenshot` | Return a PNG screenshot as an MCP image block (`marks: true` draws `@eN` boxes; optionally writes to `path`) |
 | `vein_tabs` | List open page tabs |
 | `vein_tab_new` | Open a new tab, switch the session to it, and return its map |
 | `vein_tab_switch` | Switch the session to another open tab by ID or prefix |
@@ -310,7 +328,7 @@ Add `vein` to any MCP client config:
 | `vein_apis` | List hidden JSON/XHR/fetch API endpoints discovered on the active page |
 | `vein_api_call` | Execute an HTTP API request inside the authenticated Chrome session with policy gating and fenced output |
 | `vein_compile` | Compile a recorded session into a deterministic 0-LLM-call playbook JSON |
-| `vein_run_playbook` | Replay a compiled playbook with 0 LLM calls, returning `needs_ai_fallback` and live map if the UI changed |
+| `vein_run_playbook` | Replay a compiled playbook with 0 LLM calls (supports `block_media`), returning `needs_ai_fallback` and live map if the UI changed |
 | `vein_handoff` | Take-the-Wheel human handoff (`start` opens visible Chrome on the same profile; `resume` re-attaches) |
 | `vein_replay` | Inspect recorded steps or one snapshot from SQLite |
 | `vein_policy` | View or update safety rules for a session |
@@ -320,12 +338,13 @@ Add `vein` to any MCP client config:
 | Variable | Default | Purpose |
 |---|---|---|
 | `VEIN_DB` | `~/.vein/sessions.db` | SQLite flight recorder path |
-| `VEIN_ENGINE` | `chrome` | Default CDP engine (`chrome` or `lightpanda`) |
+| `VEIN_ENGINE` | `chrome` | Default CDP engine (`chrome`, `lightpanda`, or `blood-browser`) |
 | `VEIN_PROFILE` | `default` | Named Chrome profile directory under `~/.vein/profiles/` |
 | `VEIN_CDP_URL` | unset | Explicit CDP HTTP endpoint |
-| `VEIN_CDP_PORT` | `9222–9299` (Chrome) / `9322–9399` (Lightpanda) | Port used for local auto-start |
+| `VEIN_CDP_PORT` | `9222-9299` (Chrome) / `9322-9399` (Lightpanda) / `9422-9499` (Blood Browser) | Port used for local auto-start |
 | `VEIN_CHROME_BIN` | auto-detect | Custom path to Chrome, Chromium, Brave, or Edge |
 | `VEIN_LIGHTPANDA_BIN` | auto-detect | Custom path to the `lightpanda` binary |
+| `VEIN_BLOOD_BROWSER_BIN` | auto-detect | Custom path to the `blood-browser` binary |
 | `VEIN_DOWNLOAD_DIR` | `~/.vein/downloads/<profile>` | Custom folder for browser downloads |
 | `VEIN_NO_AUTOSTART` | unset | Set non-empty to fail instead of auto-launching a browser |
 

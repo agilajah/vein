@@ -53,8 +53,17 @@ test "mcp server handles initialize, tools/list, and tools/call end to end" {
             && r.contains("vein_drag")
             && r.contains("vein_console")
             && r.contains("vein_downloads")
+            && r.contains("vein_navigate")
+            && r.contains("vein_cookies")
+            && r.contains("\"marks\"")
+            && r.contains("\"block_media\"")
             && r.contains("hover")
             && r.contains("vein_replay")
+
+        let tools_json = mcp_tools_list_json()
+        assert tools_json.contains("vein_navigate") && tools_json.contains("vein_cookies")
+        let count_parts = tools_json.split("\"inputSchema\"")
+        assert count_parts.len() == 26
 
         let disc_reply = handle_mcp_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"server/discover\",\"params\":{}}", .None)
         assert disc_reply is .Some(r)

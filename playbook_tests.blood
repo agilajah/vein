@@ -142,3 +142,36 @@ test "playbook compiles, parameterizes, replays with shifted refs, and falls bac
         assert run_risk.failed_step == 2
     }
 }
+
+test "playbook self-healing resolves across selector, role+name, ci, contains, and role_swap tiers" {
+    let snap = PageSnapshot {
+        url: "https://example.com/app",
+        title: "App",
+        lane: "chrome",
+        text_excerpt: "",
+        elements: [
+            ElementRef { ref_id: "@e1", role: "button", name: "Save Changes", tag: "button", selector: "#save-v2" },
+            ElementRef { ref_id: "@e2", role: "button", name: "Export CSV Report", tag: "button", selector: "#export-v2" },
+            ElementRef { ref_id: "@e3", role: "link", name: "Continue", tag: "a", href: "/next", selector: "#cont-link" },
+        ],
+        warnings: [],
+    }
+
+    let (t1, r1) = resolve_playbook_element_with_reason(snap.clone(), PlaybookStep { action: "click", selector: "#save-v2", fallback_role: "button", fallback_name: "Save Changes" })
+    assert t1 is .Some(e1) && e1.ref_id == "@e1" && r1 == "selector"
+
+    let (t2, r2) = resolve_playbook_element_with_reason(snap.clone(), PlaybookStep { action: "click", selector: "#old-save", fallback_role: "button", fallback_name: "Save Changes" })
+    assert t2 is .Some(e2) && e2.ref_id == "@e1" && r2 == "healed:role+name"
+
+    let (t3, r3) = resolve_playbook_element_with_reason(snap.clone(), PlaybookStep { action: "click", selector: "#old-save", fallback_role: "button", fallback_name: "save changes" })
+    assert t3 is .Some(e3) && e3.ref_id == "@e1" && r3 == "healed:role+name_ci"
+
+    let (t4, r4) = resolve_playbook_element_with_reason(snap.clone(), PlaybookStep { action: "click", selector: "#old-exp", fallback_role: "button", fallback_name: "Export CSV" })
+    assert t4 is .Some(e4) && e4.ref_id == "@e2" && r4 == "healed:name_contains"
+
+    let (t5, r5) = resolve_playbook_element_with_reason(snap.clone(), PlaybookStep { action: "click", selector: "#old-cont", fallback_role: "button", fallback_name: "Continue" })
+    assert t5 is .Some(e5) && e5.ref_id == "@e3" && r5 == "healed:role_swap"
+
+    let (t6, r6) = resolve_playbook_element_with_reason(snap, PlaybookStep { action: "click", selector: "#missing", fallback_role: "button", fallback_name: "Does Not Exist" })
+    assert t6.is_none() && r6 == ""
+}

@@ -6,6 +6,7 @@ pub struct OpenCdpOpts {
     pub profile: str = "default"
     pub headed: bool = false
     pub engine: str = "chrome"
+    pub block_media: bool = false
 }
 
 priv struct ErrorSpec {
@@ -190,6 +191,7 @@ priv fn cdp_open_with_retry(
     cdp_base: str,
     preferred_tab_id: Option<str>,
     url: str,
+    block_media: bool,
     ts: i64,
     move existing: Option<CdpSession>,
 ) -> (Result<PageSnapshot, CdpError>, Option<CdpSession>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
@@ -197,6 +199,9 @@ priv fn cdp_open_with_retry(
     match move conn_res {
         .Err(ce) => (.Err(ce), .None)
         .Ok(cdp) => {
+            if block_media {
+                cdp_session_set_block_media(mut cdp, true)
+            }
             match (try cdp_session_open_and_snapshot(mut cdp, url, ts)) {
                 .Ok(s) => (.Ok(move s), .Some(move cdp))
                 .Err(e) => {
@@ -207,6 +212,9 @@ priv fn cdp_open_with_retry(
                     match (try cdp_session_connect_tab(cdp_base, preferred_tab_id)) {
                         .Err(ce2) => (.Err(ce2), .None)
                         .Ok(cdp2) => {
+                            if block_media {
+                                cdp_session_set_block_media(mut cdp2, true)
+                            }
                             match (try cdp_session_open_and_snapshot(mut cdp2, url, ts)) {
                                 .Ok(s2) => (.Ok(move s2), .Some(move cdp2))
                                 .Err(e2) => {
@@ -403,14 +411,14 @@ pub fn open_url_warm(
         match resolved_res {
             .Err(msg) => (.Err(msg), move warm_cdp)
             .Ok(cdp_base) => {
-                let (r, w) = cdp_open_with_retry(cdp_base, pref_tab, url, ts, move warm_cdp)
+                let (r, w) = cdp_open_with_retry(cdp_base, pref_tab, url, cdp_opts.block_media, ts, move warm_cdp)
                 match r {
                     .Ok(s) => (.Ok(move s), move w)
                     .Err(e) => {
                         if normalize_engine_name(cdp_opts.engine) == "lightpanda" && cdp_opts.cdp_url.is_none() && cdp_opts.auto_start {
                             match (try resolve_or_autostart_cdp_engine(.None, "chrome", cdp_opts.profile, cdp_opts.headed)) {
                                 .Ok(ch_base) => {
-                                    let (r2, w2) = cdp_open_with_retry(ch_base, pref_tab, url, ts, move w)
+                                    let (r2, w2) = cdp_open_with_retry(ch_base, pref_tab, url, cdp_opts.block_media, ts, move w)
                                     match r2 {
                                         .Ok(s2) => {
                                             s2.warnings.push("lightpanda failed; auto-escalated to chrome")
@@ -448,7 +456,7 @@ pub fn open_url_warm(
                     }
                     match esc_cdp {
                         .Some(cdp_base) => {
-                            let (r, w) = cdp_open_with_retry(cdp_base, pref_tab, url, ts, move warm_cdp)
+                            let (r, w) = cdp_open_with_retry(cdp_base, pref_tab, url, cdp_opts.block_media, ts, move warm_cdp)
                             match r {
                                 .Ok(cs) => (.Ok(move cs), move w)
                                 .Err(_) => (.Ok(move fast_snap), move w)
@@ -945,20 +953,35 @@ pub fn tab_close_warm(
     }, .None)
 }
 
-pub fn screenshot_warm(
+pub fn screenshot_with_marks_warm(
     session_id: str,
     cdp_url_opt: Option<str>,
+    marks: bool,
     move warm_cdp: Option<CdpSession>,
 ) -> (Result<str, str>, Option<CdpSession>) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup } {
     let .Some(cdp_base) = cdp_url_opt else {
         return (.Err("screenshot requires --cdp URL (live Chrome lane)"), move warm_cdp)
+    }
+    let elements: Vec<ElementRef> = if marks {
+        let snap_opt: Option<PageSnapshot> = match (try latest_snapshot(session_id)) { .Ok(o) => o, .Err(_) => .None }
+        match snap_opt {
+            .Some(s) => s.elements
+            .None => []
+        }
+    } else {
+        []
     }
     let pref_tab = session_preferred_tab(session_id)
     let (conn_res, was_reused) = take_or_connect_cdp(cdp_base, pref_tab, move warm_cdp)
     match move conn_res {
         .Err(ce) => (.Err(ce.message), .None)
         .Ok(cdp) => {
-            match (try cdp_session_screenshot_b64(mut cdp)) {
+            let cap_res = if marks {
+                try cdp_session_screenshot_marks_b64(mut cdp, elements.view_of())
+            } else {
+                try cdp_session_screenshot_b64(mut cdp)
+            }
+            match cap_res {
                 .Ok(b64) => (.Ok(b64), .Some(move cdp))
                 .Err(e) => {
                     cdp_session_close(move cdp)
@@ -968,7 +991,12 @@ pub fn screenshot_warm(
                     match (try cdp_session_connect_tab(cdp_base, pref_tab)) {
                         .Err(ce2) => (.Err(ce2.message), .None)
                         .Ok(cdp2) => {
-                            match (try cdp_session_screenshot_b64(mut cdp2)) {
+                            let cap_res2 = if marks {
+                                try cdp_session_screenshot_marks_b64(mut cdp2, elements.view_of())
+                            } else {
+                                try cdp_session_screenshot_b64(mut cdp2)
+                            }
+                            match cap_res2 {
                                 .Ok(b642) => (.Ok(b642), .Some(move cdp2))
                                 .Err(e2) => {
                                     cdp_session_close(move cdp2)
@@ -979,6 +1007,97 @@ pub fn screenshot_warm(
                     }
                 }
             }
+        }
+    }
+}
+
+pub fn screenshot_warm(
+    session_id: str,
+    cdp_url_opt: Option<str>,
+    move warm_cdp: Option<CdpSession>,
+) -> (Result<str, str>, Option<CdpSession>) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup } {
+    screenshot_with_marks_warm(session_id, cdp_url_opt, false, move warm_cdp)
+}
+
+pub fn navigate_warm(
+    session_id: str,
+    direction: str,
+    cdp_url_opt: Option<str>,
+    move warm_cdp: Option<CdpSession>,
+) -> (ActionResult, Option<CdpSession>) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup } {
+    let .Some(cdp_base) = cdp_url_opt else {
+        return (error_result(ErrorSpec { session_id: session_id.clone(), status: "error", message: "navigation requires a live Chrome CDP lane", risk: "safe" }), move warm_cdp)
+    }
+    let prev_opt: Option<PageSnapshot> = match (try latest_snapshot(session_id)) { .Ok(o) => o, .Err(_) => .None }
+    let pref_tab = session_preferred_tab(session_id)
+    let ts = now_millis()
+    let (conn_res, _) = take_or_connect_cdp(cdp_base, pref_tab, move warm_cdp)
+    let cdp = match move conn_res {
+        .Ok(c) => move c
+        .Err(ce) => return (error_result(ErrorSpec { session_id: session_id.clone(), status: "error", message: ce.message, risk: "safe" }), .None)
+    }
+    match (try cdp_session_navigate_and_snapshot(mut cdp, direction, ts)) {
+        .Ok((msg, snap)) => {
+            let res = finalize_step(session_id, direction, "", "", msg, "safe", false, false, prev_opt, move snap)
+            (res, .Some(move cdp))
+        }
+        .Err(e) => {
+            cdp_session_close(move cdp)
+            (error_result(ErrorSpec { session_id: session_id.clone(), status: "error", message: e.message, risk: "safe" }), .None)
+        }
+    }
+}
+
+pub fn cookies_export_warm(
+    session_id: str,
+    cdp_url_opt: Option<str>,
+    move warm_cdp: Option<CdpSession>,
+) -> (Result<str, str>, Option<CdpSession>) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup } {
+    let .Some(cdp_base) = cdp_url_opt else {
+        return (.Err("cookies export requires a live Chrome CDP lane"), move warm_cdp)
+    }
+    let pref_tab = session_preferred_tab(session_id)
+    let (conn_res, _) = take_or_connect_cdp(cdp_base, pref_tab, move warm_cdp)
+    let cdp = match move conn_res {
+        .Ok(c) => move c
+        .Err(ce) => return (.Err(ce.message), .None)
+    }
+    match (try cdp_session_get_cookies_json(mut cdp)) {
+        .Ok(cj) => (.Ok(cj), .Some(move cdp))
+        .Err(e) => {
+            cdp_session_close(move cdp)
+            (.Err(e.message), .None)
+        }
+    }
+}
+
+pub fn cookies_import_warm(
+    session_id: str,
+    cookies_json: str,
+    cdp_url_opt: Option<str>,
+    move warm_cdp: Option<CdpSession>,
+) -> (Result<str, str>, Option<CdpSession>) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup } {
+    let ses_opt: Option<SessionRecord> = try ensure_session(session_id, "chrome", default_policy())
+    if ses_opt is .Some(ses) {
+        let pol = decode_policy_or_default(ses.policy_json)
+        if pol.read_only {
+            return (.Err("session is in read-only mode; cookie import is blocked"), move warm_cdp)
+        }
+    }
+    let .Some(cdp_base) = cdp_url_opt else {
+        return (.Err("cookies import requires a live Chrome CDP lane"), move warm_cdp)
+    }
+    let pref_tab = session_preferred_tab(session_id)
+    let (conn_res, _) = take_or_connect_cdp(cdp_base, pref_tab, move warm_cdp)
+    let cdp = match move conn_res {
+        .Ok(c) => move c
+        .Err(ce) => return (.Err(ce.message), .None)
+    }
+    match (try cdp_session_set_cookies_json(mut cdp, cookies_json)) {
+        .Ok(_) => (.Ok("imported cookies into active browser session"), .Some(move cdp))
+        .Err(e) => {
+            cdp_session_close(move cdp)
+            (.Err(e.message), .None)
         }
     }
 }

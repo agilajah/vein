@@ -26,6 +26,8 @@ priv struct CliOpts {
     wait_enter: bool = false
     return_headless: bool = false
     errors_only: bool = false
+    marks: bool = false
+    block_media: bool = false
     params: Vec<str> = []
     vars: Vec<str> = []
     positionals: Vec<str> = []
@@ -144,6 +146,12 @@ priv fn parse_cli_opts(args: [str], start: u64) -> CliOpts {
         } else if a == "--errors-only" {
             opts.errors_only = true
             i += 1
+        } else if a == "--marks" {
+            opts.marks = true
+            i += 1
+        } else if a == "--block-media" {
+            opts.block_media = true
+            i += 1
         } else if a == "--headed" {
             opts.headed = true
             i += 1
@@ -181,38 +189,41 @@ priv fn println_out(s: str) needs { std.sys.Stdio } {
 
 priv fn print_help() needs { std.sys.Stdio } {
     println_out("""
-    vein 0.2.0 — hybrid agentic browser engine
+    vein 0.3.0 — hybrid agentic browser engine
 
     Usage:
-      vein open <url> [--session ID] [--profile NAME] [--lane auto|fast|chrome] [--cdp URL] [--allow-private] [--text] [--json] [--db PATH]
+      vein open <url> [--session ID] [--profile NAME] [--lane auto|fast|chrome] [--block-media] [--cdp URL] [--allow-private] [--text] [--json] [--db PATH]
       vein map [--session ID] [--text] [--json] [--db PATH]
       vein diff [--session ID] [--json] [--db PATH]
+      vein back | forward | reload [--session ID] [--profile NAME] [--engine E] [--cdp URL] [--json] [--db PATH]
       vein click <@eN> | --xy X,Y [--session ID] [--profile NAME] [--engine E] [--approve] [--cdp URL] [--json] [--db PATH]
       vein hover <@eN> | --xy X,Y [--session ID] [--profile NAME] [--engine E] [--cdp URL] [--json] [--db PATH]
       vein drag <from_@eN|xy:X,Y> <to_@eN|xy:X,Y> [--session ID] [--profile NAME] [--engine E] [--approve] [--cdp URL] [--json] [--db PATH]
       vein upload <@eN> <FILE1> [FILE2 ...] [--session ID] [--profile NAME] [--engine E] [--approve] [--cdp URL] [--json] [--db PATH]
       vein console [--errors-only] [--session ID] [--json] [--db PATH]
       vein downloads [--profile NAME] [--json]
+      vein cookies export [PATH] | import <PATH> [--session ID] [--profile NAME] [--cdp URL] [--db PATH]
       vein type <@eN> <text> [--session ID] [--profile NAME] [--approve] [--cdp URL] [--json] [--db PATH]
       vein select <@eN> <option> [--session ID] [--profile NAME] [--approve] [--cdp URL] [--json] [--db PATH]
       vein scroll [down|up|top|bottom] [--px N] [--session ID] [--profile NAME] [--cdp URL] [--json] [--db PATH]
       vein press <key> [@eN] [--session ID] [--profile NAME] [--cdp URL] [--approve] [--db PATH]
       vein wait <selector-or-text> [--timeout MS] [--session ID] [--profile NAME] [--cdp URL] [--json] [--db PATH]
-      vein screenshot [OUT_PATH] [--session ID] [--profile NAME] [--cdp URL]
+      vein screenshot [OUT_PATH] [--marks] [--session ID] [--profile NAME] [--cdp URL]
       vein tabs [--session ID] [--profile NAME] [--cdp URL] [--json] [--db PATH]
       vein tab new [url] | switch <tab_id> | close <tab_id> [--session ID] [--profile NAME] [--cdp URL] [--json] [--db PATH]
       vein webmcp [call <tool> <json_args>] [--session ID] [--profile NAME] [--approve] [--cdp URL] [--db PATH]
       vein apis [--session ID] [--json] [--db PATH]
       vein api call <METHOD> <URL> [BODY_JSON] [--session ID] [--profile NAME] [--approve] [--cdp URL] [--json] [--db PATH]
       vein compile [OUT_PATH] [--session ID] [--name NAME] [--param key=literal] [--db PATH]
-      vein run <PLAYBOOK_PATH> [--session ID] [--profile NAME] [--var key=val] [--allow-private] [--approve] [--cdp URL] [--json] [--db PATH]
+      vein run <PLAYBOOK_PATH> [--session ID] [--profile NAME] [--block-media] [--var key=val] [--allow-private] [--approve] [--cdp URL] [--json] [--db PATH]
       vein handoff [start|resume] [--reason TEXT] [--wait] [--headless] [--session ID] [--profile NAME] [--cdp URL] [--json] [--db PATH]
       vein policy [--session ID] [--read-only] [--allow-domain D] [--block-domain D] [--allow-private] [--db PATH]
       vein replay [--session ID] [--step N] [--db PATH]
       vein sessions [--db PATH]
-      vein chrome start [--profile NAME] [--port N] [--headed]
-      vein engine start [--engine chrome|lightpanda] [--profile NAME] [--port N] [--headed]
-      vein mcp [--engine chrome|lightpanda] [--profile NAME] [--cdp URL] [--headed]
+      vein doctor [--json] [--db PATH]
+      vein chrome start|stop [--profile NAME] [--port N] [--headed]
+      vein engine start|stop [--engine chrome|lightpanda|blood-browser] [--profile NAME] [--port N] [--headed]
+      vein mcp [--engine chrome|lightpanda|blood-browser] [--profile NAME] [--block-media] [--cdp URL] [--headed]
       vein help | --version
     """)
 }
@@ -225,7 +236,7 @@ pub fn main() -> u8 {
             return 0u8
         }
         if args[0] == "--version" || args[0] == "-V" {
-            println_out("vein 0.2.0")
+            println_out("vein 0.3.0")
             return 0u8
         }
         let cmd = args[0]
@@ -234,17 +245,62 @@ pub fn main() -> u8 {
         let engine = resolve_engine(opts.engine)
         let db_path = if opts.db_path.is_empty() { default_db_path() } else { opts.db_path.clone() }
 
+        if cmd == "doctor" {
+            let chrome_bin = find_chrome_binary() ?? ""
+            let lp_bin = find_lightpanda_binary() ?? ""
+            let bb_bin = find_blood_browser_binary() ?? ""
+            if opts.json_out {
+                let c_json = if chrome_bin.is_empty() { "null" } else { "\"${escape_json_str(chrome_bin)}\"" }
+                let l_json = if lp_bin.is_empty() { "null" } else { "\"${escape_json_str(lp_bin)}\"" }
+                let b_json = if bb_bin.is_empty() { "null" } else { "\"${escape_json_str(bb_bin)}\"" }
+                println_out("{\"version\":\"0.3.0\",\"db_path\":\"${escape_json_str(db_path)}\",\"engines\":{\"chrome\":$c_json,\"lightpanda\":$l_json,\"blood_browser\":$b_json}}")
+            } else {
+                println_out("vein 0.3.0 doctor")
+                println_out("  db:            $db_path")
+                let c_disp = if chrome_bin.is_empty() { "(not found)" } else { chrome_bin }
+                let l_disp = if lp_bin.is_empty() { "(not found — optional)" } else { lp_bin }
+                let b_disp = if bb_bin.is_empty() { "(not found — optional)" } else { bb_bin }
+                println_out("  chrome:        $c_disp")
+                println_out("  lightpanda:    $l_disp")
+                println_out("  blood-browser: $b_disp")
+                println_out("  mcp (claude):  claude mcp add vein -- vein mcp")
+                println_out("  mcp (codex):   codex mcp add vein -- vein mcp")
+            }
+            return 0u8
+        }
+
         if cmd == "engine" {
-            if opts.positionals.len() == 0 || opts.positionals[0] != "start" {
-                std.sys.Stdio.eprintln("usage: vein engine start [--engine chrome|lightpanda] [--profile NAME] [--port N] [--headed]")
+            if opts.positionals.len() == 0 || (opts.positionals[0] != "start" && opts.positionals[0] != "stop") {
+                std.sys.Stdio.eprintln("usage: vein engine start|stop [--engine chrome|lightpanda|blood-browser] [--profile NAME] [--port N] [--headed]")
                 return 2u8
             }
             let port = if opts.port > 0u16 { opts.port } else { engine_default_port(engine, profile) }
             provide { http.DnsLookup } {
+                if opts.positionals[0] == "stop" {
+                    let closed = cdp_browser_close("http://127.0.0.1:$port")
+                    if closed {
+                        println_out("Stopped $engine CDP on port $port")
+                        return 0u8
+                    }
+                    std.sys.Stdio.eprintln("vein: failed to stop $engine CDP on port $port")
+                    return 1u8
+                }
                 if engine == "lightpanda" {
                     match (try launch_lightpanda_daemon(port)) {
                         .Ok(pid) => {
                             println_out("Lightpanda CDP ready at http://127.0.0.1:$port (pid $pid)")
+                            return 0u8
+                        }
+                        .Err(e) => {
+                            std.sys.Stdio.eprintln("vein: ${e.message}")
+                            return 1u8
+                        }
+                    }
+                }
+                if engine == "blood-browser" {
+                    match (try launch_blood_browser_daemon(port)) {
+                        .Ok(pid) => {
+                            println_out("Blood Browser CDP ready at http://127.0.0.1:$port (pid $pid)")
                             return 0u8
                         }
                         .Err(e) => {
@@ -269,14 +325,23 @@ pub fn main() -> u8 {
         }
 
         if cmd == "chrome" {
-            if opts.positionals.len() == 0 || opts.positionals[0] != "start" {
-                std.sys.Stdio.eprintln("usage: vein chrome start [--profile NAME] [--port N] [--headed]")
+            if opts.positionals.len() == 0 || (opts.positionals[0] != "start" && opts.positionals[0] != "stop") {
+                std.sys.Stdio.eprintln("usage: vein chrome start|stop [--profile NAME] [--port N] [--headed]")
                 return 2u8
             }
             let port = if opts.port > 0u16 { opts.port } else { profile_default_port(profile) }
             let home = std.sys.Env.var("HOME") ?? "/tmp"
             let profile_dir = "$home/.vein/profiles/$profile"
             provide { http.DnsLookup } {
+                if opts.positionals[0] == "stop" {
+                    let closed = cdp_browser_close("http://127.0.0.1:$port")
+                    if closed {
+                        println_out("Stopped Chrome CDP on port $port")
+                        return 0u8
+                    }
+                    std.sys.Stdio.eprintln("vein: failed to stop Chrome CDP on port $port")
+                    return 1u8
+                }
                 match (try launch_chrome_daemon(port, opts.headed, profile_dir)) {
                     .Ok(pid) => {
                         println_out("Chrome CDP ready at http://127.0.0.1:$port (pid $pid, profile $profile)")
@@ -312,8 +377,93 @@ pub fn main() -> u8 {
                         profile: profile,
                         headed: opts.headed,
                         engine: engine,
+                        block_media: opts.block_media,
                     }
                     return run_mcp_stdio(mcp_opts)
+                }
+                if cmd == "back" || cmd == "forward" || cmd == "reload" {
+                    let cdp_base = match (try resolve_or_autostart_cdp_engine(opts.cdp, engine, profile, opts.headed)) {
+                        .Ok(u) => u
+                        .Err(e) => {
+                            std.sys.Stdio.eprintln("vein: ${e.message}")
+                            return 1u8
+                        }
+                    }
+                    let (res, warm) = navigate_warm(opts.session, cmd, .Some(cdp_base), .None)
+                    close_optional_cdp(move warm)
+                    if opts.json_out {
+                        println_out(std.json.encode<ActionResult>(res))
+                    } else {
+                        println_out(render_action_result(res, false))
+                    }
+                    return if res.ok { 0u8 } else { 1u8 }
+                }
+                if cmd == "cookies" {
+                    if opts.positionals.len() == 0 {
+                        std.sys.Stdio.eprintln("usage: vein cookies export [PATH] | import <PATH>")
+                        return 2u8
+                    }
+                    let sub = ascii_lower(opts.positionals[0])
+                    let cdp_base = match (try resolve_or_autostart_cdp_engine(opts.cdp, engine, profile, opts.headed)) {
+                        .Ok(u) => u
+                        .Err(e) => {
+                            std.sys.Stdio.eprintln("vein: ${e.message}")
+                            return 1u8
+                        }
+                    }
+                    if sub == "export" {
+                        let (res, warm) = cookies_export_warm(opts.session, .Some(cdp_base), .None)
+                        close_optional_cdp(move warm)
+                        match res {
+                            .Ok(cj) => {
+                                if opts.positionals.len() >= 2 {
+                                    let out_p = opts.positionals[1].clone()
+                                    match (try std.sys.write_text(out_p, cj)) {
+                                        .Ok(_) => {
+                                            println_out("Exported cookies to $out_p")
+                                            return 0u8
+                                        }
+                                        .Err(io_err) => {
+                                            std.sys.Stdio.eprintln("vein: failed to write cookies to '${io_err.path}'")
+                                            return 1u8
+                                        }
+                                    }
+                                }
+                                println_out(cj)
+                                return 0u8
+                            }
+                            .Err(msg) => {
+                                std.sys.Stdio.eprintln("vein: $msg")
+                                return 1u8
+                            }
+                        }
+                    }
+                    if sub == "import" {
+                        if opts.positionals.len() < 2 {
+                            std.sys.Stdio.eprintln("usage: vein cookies import <PATH>")
+                            return 2u8
+                        }
+                        let in_p = opts.positionals[1].clone()
+                        let raw_opt: Option<str> = try std.sys.Fs.read_text(in_p)
+                        let .Some(raw_json) = raw_opt else {
+                            std.sys.Stdio.eprintln("vein: failed to read cookies file '$in_p'")
+                            return 1u8
+                        }
+                        let (res, warm) = cookies_import_warm(opts.session, raw_json, .Some(cdp_base), .None)
+                        close_optional_cdp(move warm)
+                        match res {
+                            .Ok(msg) => {
+                                println_out(msg)
+                                return 0u8
+                            }
+                            .Err(msg) => {
+                                std.sys.Stdio.eprintln("vein: $msg")
+                                return 1u8
+                            }
+                        }
+                    }
+                    std.sys.Stdio.eprintln("usage: vein cookies export [PATH] | import <PATH>")
+                    return 2u8
                 }
                 if cmd == "screenshot" {
                     let out_path = if opts.positionals.len() > 0 { opts.positionals[0].clone() } else { "vein-screenshot.png" }
@@ -324,7 +474,7 @@ pub fn main() -> u8 {
                             return 1u8
                         }
                     }
-                    let (shot_res, warm) = screenshot_warm(opts.session, .Some(cdp_base), .None)
+                    let (shot_res, warm) = screenshot_with_marks_warm(opts.session, .Some(cdp_base), opts.marks, .None)
                     close_optional_cdp(move warm)
                     match shot_res {
                         .Ok(b64) => {
@@ -452,6 +602,7 @@ pub fn main() -> u8 {
                         profile: profile,
                         headed: opts.headed,
                         engine: engine,
+                        block_media: opts.block_media,
                     }
                     let (res, warm) = open_url_warm(opts.session, opts.positionals[0], opts.lane, open_opts, opts.allow_private, opts.include_text, .None)
                     close_optional_cdp(move warm)
@@ -846,6 +997,7 @@ pub fn main() -> u8 {
                         profile: profile,
                         headed: opts.headed,
                         engine: engine,
+                        block_media: opts.block_media,
                     }
                     let (run_res, warm) = run_playbook_warm(opts.session, pb, vars.view_of(), open_opts, opts.allow_private, opts.approve, .None)
                     close_optional_cdp(move warm)

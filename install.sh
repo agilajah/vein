@@ -24,7 +24,7 @@ trap cleanup EXIT
 
 if [ "$VERSION" = "latest" ]; then
   base="https://github.com/$REPO/releases/latest/download"
-  tag="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+  tag="$(curl -fsSI "https://github.com/$REPO/releases/latest" | awk 'BEGIN{IGNORECASE=1} /^location:/{print $2}' | tr -d '\r' | sed 's#.*/tag/##')"
   if [ -z "$tag" ]; then
     echo "vein installer: could not resolve latest release tag from $REPO" >&2
     exit 1
