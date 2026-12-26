@@ -182,6 +182,7 @@ The installer verifies SHA-256 checksums against the release's `SHA256SUMS.txt` 
 Requires [Blood](https://blood-lang.org) (`0.0.19`).
 
 ```sh
+blood pkg fetch
 blood test
 blood check
 blood build vein.main --release -o ./vein

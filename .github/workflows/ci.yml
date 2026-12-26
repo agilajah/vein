@@ -61,6 +61,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          blood pkg fetch
           blood test
           blood check
           if blood lint vein 2>&1 | grep -E "warning lint"; then

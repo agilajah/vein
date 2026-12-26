@@ -84,6 +84,7 @@ jobs:
           if [ -n "${{ matrix.blood_cpu }}" ]; then
             export BLOOD_CPU="${{ matrix.blood_cpu }}"
           fi
+          blood pkg fetch
           blood test
           blood check
           blood build vein.main --release -o ./vein
