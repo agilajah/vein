@@ -66,23 +66,55 @@ pub fn resolve_relative_url(base_url: str, href: str) -> str {
     "$origin${dir_view.to_owned()}$h"
 }
 
-pub fn fast_fetch_page(url: str, now_ms: i64) -> PageSnapshot needs { http.Client } fails { FastLaneError } {
-    let req = http.ClientRequest.get(url)
-        .with_timeout(http.ClientTimeout { connect_ms: 8_000, headers_ms: 10_000, total_ms: 15_000, idle_ms: 10_000 })
-        .with_max_response_bytes(2 * 1024 * 1024)
-    let req = req.with_header("User-Agent", "vein/0.1") catch {
-        err => fail FastLaneError { message: "invalid default header: ${std.text.show(err)}" }
+priv fn is_redirect_status(status: u16) -> bool {
+    status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16
+}
+
+pub fn fast_fetch_page_with_policy(url: str, policy: Policy, now_ms: i64) -> PageSnapshot needs { http.Client } fails { FastLaneError } {
+    let cur_url = url.clone()
+    let resp_opt: Option<http.ClientResponse> = .None
+    for hop in 0..9 {
+        let req = http.ClientRequest.get(cur_url)
+            .with_timeout(http.ClientTimeout { connect_ms: 8_000, headers_ms: 10_000, total_ms: 15_000, idle_ms: 10_000 })
+            .with_max_response_bytes(2 * 1024 * 1024)
+        let req = req.with_header("User-Agent", "vein/0.2.0") catch {
+            err => fail FastLaneError { message: "invalid default header: ${std.text.show(err)}" }
+        }
+        let resp = try {
+            http.Client.execute(req)?
+        } catch {
+            err => fail FastLaneError { message: err.describe() }
+        }
+        if is_redirect_status(resp.status) {
+            if hop >= 8 {
+                fail FastLaneError { message: "too many redirects (max 8) fetching $url" }
+            }
+            let loc_opt = resp.headers.get("location")
+            let .Some(loc) = loc_opt else {
+                resp_opt = .Some(move resp)
+                break
+            }
+            let next_url = resolve_relative_url(cur_url, loc)
+            let (cur_scheme, _) = parse_url_host(cur_url)
+            let (next_scheme, _) = parse_url_host(next_url)
+            if cur_scheme == "https" && next_scheme == "http" {
+                fail FastLaneError { message: "redirect blocked by policy: refusing HTTPS to HTTP downgrade ($next_url)" }
+            }
+            match check_url_policy(next_url, policy) {
+                .Deny { reason } => fail FastLaneError { message: "redirect blocked by policy: $reason" }
+                .RequireApproval { reason, .. } => fail FastLaneError { message: "redirect blocked by policy: $reason" }
+                .Allow => ()
+            }
+            cur_url = next_url
+            continue
+        }
+        resp_opt = .Some(move resp)
+        break
     }
-    let resp = try {
-        http.execute_with_redirects(req, http.RedirectConfig {
-            max_redirects: 8,
-            strip_sensitive_cross_origin: true,
-            allow_https_downgrade: false,
-        })?
-    } catch {
-        err => fail FastLaneError { message: err.describe() }
+    let .Some(resp) = resp_opt else {
+        fail FastLaneError { message: "failed to fetch $url" }
     }
-    let final_url = if resp.url.is_empty() { url.clone() } else { resp.url.clone() }
+    let final_url = if resp.url.is_empty() { cur_url.clone() } else { resp.url.clone() }
     let body_str = std.sys.decode_utf8_lossy(resp.body)
     let ct = ascii_lower(resp.headers.get("content-type") ?? "")
     let is_html = ct.is_empty() || ct.contains("html") || ct.contains("xml") || body_str.trim().starts_with("<")

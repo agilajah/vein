@@ -656,9 +656,13 @@ pub fn cdp_prepare_input_js(action: str, selector: str) -> str {
         const res = resolveSelWithOffset(sel);
         const el = res.el;
         if (!el) return JSON.stringify({ ok: false, error: 'element not found for selector: ' + sel, x: 0, y: 0, tag: '', editable: false, may_navigate: false, before_url: location.href });
-        el.scrollIntoView({ block: 'center', inline: 'center' });
-        await new Promise(r => requestAnimationFrame(() => r()));
-        const r = el.getBoundingClientRect();
+        const r0 = el.getBoundingClientRect();
+        const inView = r0.width > 0 && r0.height > 0 && r0.top >= 0 && r0.left >= 0 && r0.bottom <= window.innerHeight && r0.right <= window.innerWidth;
+        if (!inView) {
+          el.scrollIntoView({ block: 'center', inline: 'center' });
+          await new Promise(r => requestAnimationFrame(() => r()));
+        }
+        const r = inView ? r0 : el.getBoundingClientRect();
         const x = Math.round(res.offX + r.left + r.width / 2);
         const y = Math.round(res.offY + r.top + r.height / 2);
         const tag = (el.tagName || '').toLowerCase();
@@ -744,13 +748,36 @@ pub fn cdp_inspector_js() -> str {
           consequential: form.hasAttribute('toolautosubmit')
         });
       }
+      const stripZW = (s) => String(s || '').replace(/[\\u200B-\\u200D\\u2060\\uFEFF\\u00AD]/g, '');
+      const isStealthHidden = (el) => {
+        if (!el || el.nodeType !== 1) return false;
+        if (el.hidden || el.getAttribute('aria-hidden') === 'true') return true;
+        const win = (el.ownerDocument && el.ownerDocument.defaultView) ? el.ownerDocument.defaultView : window;
+        const cs = win.getComputedStyle(el);
+        if (!cs) return true;
+        if (cs.display === 'none' || cs.visibility === 'hidden') return true;
+        const op = parseFloat(cs.opacity);
+        if (!Number.isNaN(op) && op === 0) return true;
+        const fs = parseFloat(cs.fontSize);
+        if (!Number.isNaN(fs) && fs === 0) return true;
+        const col = String(cs.color || '').replace(/\\s+/g, '').toLowerCase();
+        if (col === 'transparent' || col === 'rgba(0,0,0,0)') return true;
+        const cp = String(cs.clipPath || '').replace(/\\s+/g, '').toLowerCase();
+        if (cp.includes('inset(100%') || cp.includes('inset(50%')) return true;
+        if (cp === 'rect(0px,0px,0px,0px)' || String(cs.clip || '').replace(/\\s+/g, '').toLowerCase().startsWith('rect(0')) return true;
+        const ti = parseFloat(cs.textIndent);
+        if (!Number.isNaN(ti) && ti <= -999) return true;
+        const r = el.getBoundingClientRect();
+        if (r.right < -500 || r.bottom < -500) return true;
+        if (r.width <= 1 && r.height <= 1 && cs.overflow === 'hidden') return true;
+        return false;
+      };
       const isVisible = (el) => {
         if (!el || el.hidden || el.getAttribute('aria-hidden') === 'true') return false;
         if (el.tagName === 'INPUT' && (el.type || '').toLowerCase() === 'file') {
           return !el.disabled;
         }
-        const cs = (el.ownerDocument && el.ownerDocument.defaultView ? el.ownerDocument.defaultView : window).getComputedStyle(el);
-        if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return false;
+        if (isStealthHidden(el)) return false;
         const r = el.getBoundingClientRect();
         return r.width > 0 && r.height > 0;
       };
@@ -762,7 +789,7 @@ pub fn cdp_inspector_js() -> str {
         if (el.tagName === 'A' && href && href.length <= 80) return 'a[href="' + href.replace(/"/g, '\\\\"') + '"]';
         return el.tagName.toLowerCase() + '[data-vein-idx="' + idx + '"]';
       };
-      const q = 'a[href],button,input:not([type="hidden"]),textarea,select,[contenteditable="true"],[contenteditable=""],[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="radio"],[role="tab"],[role="menuitem"],[role="searchbox"],[role="combobox"]';
+      const q = 'a[href],button,input:not([type="hidden"]),textarea,select,[contenteditable="true"],[contenteditable=""],[draggable="true"],[role="button"],[role="link"],[role="textbox"],[role="checkbox"],[role="radio"],[role="tab"],[role="menuitem"],[role="searchbox"],[role="combobox"]';
       const elements = [];
       let idx = 0;
       const shadowTexts = [];
@@ -776,15 +803,26 @@ pub fn cdp_inspector_js() -> str {
         }
         return 'path::' + chain.concat([localSel]).join(' >> ');
       };
+      const isClickableCursor = (el) => {
+        const tag = (el.tagName || '').toLowerCase();
+        if (tag !== 'span' && tag !== 'div') return false;
+        if (el.children.length > 0) return false;
+        const txt = (el.textContent || '').trim();
+        if (!txt || txt.length > 80) return false;
+        const win = (el.ownerDocument && el.ownerDocument.defaultView) ? el.ownerDocument.defaultView : window;
+        const cs = win.getComputedStyle(el);
+        return cs && cs.cursor === 'pointer';
+      };
       const walkRoot = (root, chain) => {
-        const nodes = root.querySelectorAll(q);
-        for (const el of nodes) {
-          if (elements.length >= 250) break;
-          if (!isVisible(el)) continue;
+        const seenEls = new Set();
+        const addEl = (el, forcedRole) => {
+          if (elements.length >= 250 || seenEls.has(el)) return;
+          if (!isVisible(el)) return;
+          seenEls.add(el);
           idx++;
           const tag = el.tagName.toLowerCase();
           el.setAttribute('data-vein-idx', String(idx));
-          let role = (el.getAttribute('role') || '').toLowerCase();
+          let role = forcedRole || (el.getAttribute('role') || '').toLowerCase();
           if (!role) {
             if (tag === 'a') role = 'link';
             else if (tag === 'button') role = 'button';
@@ -818,6 +856,21 @@ pub fn cdp_inspector_js() -> str {
             selector,
             disabled: !!el.disabled
           });
+        };
+        const nodes = root.querySelectorAll(q);
+        for (const el of nodes) {
+          addEl(el, '');
+        }
+        if (elements.length < 250) {
+          for (const el of root.querySelectorAll('span,div')) {
+            if (elements.length >= 250) break;
+            if (!isClickableCursor(el)) continue;
+            if (el.closest && el.closest(q)) continue;
+            const win = (el.ownerDocument && el.ownerDocument.defaultView) ? el.ownerDocument.defaultView : window;
+            const cs = win.getComputedStyle(el);
+            const r = (cs && String(cs.textDecorationLine || cs.textDecoration || '').includes('underline')) ? 'link' : 'button';
+            addEl(el, r);
+          }
         }
         for (const h of root.querySelectorAll('[hidden],[aria-hidden="true"],[style*="display:none"],[style*="display: none"],[style*="opacity:0"],[style*="visibility:hidden"]')) {
           hiddenTexts.push((h.textContent || '').toLowerCase());
@@ -857,11 +910,69 @@ pub fn cdp_inspector_js() -> str {
         }
       };
       walkRoot(document, []);
-      const hiddenSusp = hiddenTexts.join(' ');
-      if (hiddenSusp.includes('ignore previous') || hiddenSusp.includes('system prompt') || hiddenSusp.includes('exfiltrate') || hiddenSusp.includes('disregard prior')) {
+      const hiddenSusp = stripZW(hiddenTexts.join(' ')).toLowerCase();
+      if (hiddenSusp.includes('ignore previous') || hiddenSusp.includes('ignore all previous') || hiddenSusp.includes('system prompt') || hiddenSusp.includes('exfiltrate') || hiddenSusp.includes('disregard prior') || hiddenSusp.includes('disregard previous')) {
         warnings.push('hidden element contained suspicious instruction-like text and was stripped');
       }
-      const baseText = ((document.body && document.body.innerText) || '').replace(/\\s+/g, ' ').trim();
+      const extractSafeText = (rootEl) => {
+        if (!rootEl) return '';
+        const out = [];
+        const hiddenCache = new WeakMap();
+        const isAncestorHidden = (node) => {
+          if (!node || node.nodeType !== 1) return false;
+          if (hiddenCache.has(node)) return hiddenCache.get(node);
+          const tag = (node.tagName || '').toLowerCase();
+          const selfHide = tag === 'script' || tag === 'style' || tag === 'noscript' || tag === 'template' || isStealthHidden(node);
+          if (selfHide) {
+            hiddenCache.set(node, true);
+            return true;
+          }
+          const par = node.parentElement;
+          const parHide = par && par !== rootEl ? isAncestorHidden(par) : (par === rootEl ? isStealthHidden(rootEl) : false);
+          hiddenCache.set(node, parHide);
+          return parHide;
+        };
+        const blockTags = new Set(['address','article','aside','blockquote','br','dd','div','dl','dt','fieldset','figcaption','figure','footer','form','h1','h2','h3','h4','h5','h6','header','hr','li','main','nav','ol','p','pre','section','table','tbody','td','tfoot','th','thead','tr','ul']);
+        const nearestBlock = (node) => {
+          let p = node;
+          while (p && p !== rootEl) {
+            if (p.nodeType === 1 && blockTags.has((p.tagName || '').toLowerCase())) return p;
+            p = p.parentElement;
+          }
+          return rootEl;
+        };
+        let prevBlock = null;
+        const doc = rootEl.ownerDocument || document;
+        const walker = doc.createTreeWalker(rootEl, NodeFilter.SHOW_TEXT);
+        let cur = walker.nextNode();
+        while (cur) {
+          const rawVal = cur.nodeValue || '';
+          const val = rawVal.trim();
+          if (val) {
+            const p = cur.parentElement;
+            if (p && isAncestorHidden(p)) {
+              const ptag = (p.tagName || '').toLowerCase();
+              if (ptag !== 'script' && ptag !== 'style' && ptag !== 'noscript') {
+                hiddenTexts.push(stripZW(val).toLowerCase());
+              }
+            } else {
+              const blk = nearestBlock(p);
+              if (prevBlock !== null && blk !== prevBlock) {
+                out.push(' ');
+              }
+              out.push(rawVal);
+              prevBlock = blk;
+            }
+          }
+          cur = walker.nextNode();
+        }
+        return out.join('').replace(/\\s+/g, ' ').trim();
+      };
+      const baseText = extractSafeText(document.body);
+      const hiddenSuspAfter = stripZW(hiddenTexts.join(' ')).toLowerCase();
+      if (warnings.length === 0 && (hiddenSuspAfter.includes('ignore previous') || hiddenSuspAfter.includes('ignore all previous') || hiddenSuspAfter.includes('system prompt') || hiddenSuspAfter.includes('exfiltrate') || hiddenSuspAfter.includes('disregard prior') || hiddenSuspAfter.includes('disregard previous'))) {
+        warnings.push('hidden element contained suspicious instruction-like text and was stripped');
+      }
       const bodyText = (baseText + (shadowTexts.length ? (' ' + shadowTexts.join(' ')) : '')).trim().slice(0, 2000);
       const discovered_apis = Array.isArray(window.__veinNet) ? window.__veinNet.slice(0, 30) : [];
       try {
@@ -1042,7 +1153,7 @@ pub fn cdp_action_js(action: str, selector: str, value: str) -> str {
     """
 }
 
-pub fn decode_cdp_snapshot(payload_json: str, now_ms: i64) -> PageSnapshot fails { CdpError } {
+priv fn decode_cdp_snapshot_with_frames(payload_json: str, now_ms: i64) -> (PageSnapshot, Vec<CdpCrossOriginFrame>) fails { CdpError } {
     let payload = try {
         std.json.decode<CdpExtractPayload>(payload_json)?
     } catch {
@@ -1080,7 +1191,12 @@ pub fn decode_cdp_snapshot(payload_json: str, now_ms: i64) -> PageSnapshot fails
         captured_at_ms: now_ms,
     }
     sanitize_and_scan(mut snap)
-    snap
+    (move snap, move payload.cross_origin_iframes)
+}
+
+pub fn decode_cdp_snapshot(payload_json: str, now_ms: i64) -> PageSnapshot fails { CdpError } {
+    let (snap, _) = decode_cdp_snapshot_with_frames(payload_json, now_ms)?
+    move snap
 }
 
 pub fn extract_screenshot_b64(cdp_envelope_json: str) -> str fails { CdpError } {
@@ -1363,14 +1479,14 @@ priv fn cdp_wait_ready_fast_scoped(
             }
         }
     }
-    for _ in 0..80 {
+    for _ in 0..200 {
         let ready_opt: Option<str> = try cdp_eval_string_scoped(mut ws, mut next_id, session_id, "document.readyState")
         if ready_opt is .Some(st) {
             if st == "complete" {
                 return
             }
         }
-        std.sys.Clock.sleep(std.time.millis(25))
+        std.sys.Clock.sleep(std.time.millis(10))
     }
 }
 
@@ -1666,7 +1782,7 @@ priv fn cdp_wait_after_click_scoped(
     before_url: str,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     if may_navigate && !before_url.is_empty() {
-        for _ in 0..24 {
+        for _ in 0..40 {
             let st_opt: Option<str> = try cdp_eval_string_scoped(mut ws, mut next_id, session_id, "location.href + '|' + document.readyState")
             if st_opt is .Some(st) {
                 let pipe = st.find("|") ?? std.u64.MAX
@@ -1683,10 +1799,10 @@ priv fn cdp_wait_after_click_scoped(
                     }
                 }
             }
-            std.sys.Clock.sleep(std.time.millis(25))
+            std.sys.Clock.sleep(std.time.millis(10))
         }
     }
-    let _ = try cdp_eval_string_scoped(mut ws, mut next_id, session_id, "(async () => { await new Promise(r => requestAnimationFrame(() => setTimeout(r, 0))); return 'ok'; })()")
+    let _ = try cdp_eval_string_scoped(mut ws, mut next_id, session_id, "(async () => { await new Promise(r => setTimeout(r, 0)); return 'ok'; })()")
 }
 
 pub fn cdp_session_enable_downloads(
@@ -1844,12 +1960,9 @@ priv fn cdp_snapshot_with_oopifs(
     now_ms: i64,
 ) -> PageSnapshot needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { CdpError } {
     let payload_json = cdp_eval_string_scoped(mut s.ws, mut s.next_id, s.session_id, cdp_inspector_js())?
-    let snap = decode_cdp_snapshot(payload_json, now_ms)?
-    let payload_opt: Option<CdpExtractPayload> = try std.json.decode<CdpExtractPayload>(payload_json)
-    if payload_opt is .Some(p) {
-        if p.cross_origin_iframes.len() > 0 {
-            cdp_augment_oopifs(s.base_url, mut snap, p.cross_origin_iframes.view_of(), now_ms)
-        }
+    let (snap, co_frames) = decode_cdp_snapshot_with_frames(payload_json, now_ms)?
+    if co_frames.len() > 0 {
+        cdp_augment_oopifs(s.base_url, mut snap, co_frames.view_of(), now_ms)
     }
     snap
 }
@@ -1871,7 +1984,7 @@ pub fn cdp_session_open_and_snapshot(
     s.next_id += 1
     let nav_params = "{\"url\":\"${escape_json_str(url)}\"}"
     let _ = cdp_send_and_wait_scoped(mut s.ws, id, s.session_id, "Page.navigate", nav_params, 15_000)?
-    std.sys.Clock.sleep(std.time.millis(30))
+    std.sys.Clock.sleep(std.time.millis(5))
     cdp_wait_ready_fast_scoped(mut s.ws, mut s.next_id, s.session_id, true)
     cdp_snapshot_with_oopifs(mut s, now_ms)?
 }
@@ -1959,7 +2072,9 @@ pub fn cdp_session_action_and_snapshot(
                 cdp_wait_after_click_scoped(mut s.ws, mut s.next_id, s.session_id, prep.may_navigate, prep.before_url)
             }
         }
-        cdp_wait_ready_fast_scoped(mut s.ws, mut s.next_id, s.session_id, false)
+        if prep.may_navigate {
+            cdp_wait_ready_fast_scoped(mut s.ws, mut s.next_id, s.session_id, false)
+        }
         let snap = cdp_snapshot_with_oopifs(mut s, now_ms)?
         return (out_msg, move snap)
     }
@@ -2077,7 +2192,7 @@ pub fn cdp_session_wait_and_snapshot(
         if std.sys.Clock.now() >= deadline_ns {
             fail CdpError { message: "timed out after ${budget_ms}ms waiting for '$target'" }
         }
-        std.sys.Clock.sleep(std.time.millis(100))
+        std.sys.Clock.sleep(std.time.millis(25))
     }
 }
 

@@ -104,68 +104,116 @@ flowchart LR
 
 ## Benchmarks
 
-Measured locally on macOS arm64 with the `--release` build (`./vein`) and headless Chrome (with real `isTrusted: true` CDP input enabled). Reproduce both suites:
+Measured locally on macOS arm64 with the `--release` build (`./vein`) and headless Chrome (real `isTrusted: true` CDP input enabled). Reproduce all suites:
 
 ```sh
-python3 bench/run_bench.py
+python3 bench/suite.py --rounds 5
 python3 bench/compare.py
+python3 bench/run_bench.py
 ```
 
-### Head-to-head: `vein` vs `@playwright/mcp` (same Chrome, same 6-step workload)
+### Multi-round suite (`bench/suite.py`, 5 rounds, real Chrome)
 
 Measured against `@playwright/mcp@latest` (`--headless --browser=chrome --isolated`, calling `browser_snapshot` whenever responses link a `.yml` file instead of returning refs inline):
 
+#### Workload A — E-Commerce 6-step flow
+
 | Metric | `@playwright/mcp` | `vein` (MCP diff) | `vein` (Compiled Playbook) |
 |---|---:|---:|---:|
-| Total response chars (6 steps) | 27,709 | **4,799** (82.7% fewer, 5.8x smaller) | **0 LLM tokens** |
-| Est. tokens (`chars/4`) | 6,927 | **1,200** | **0** |
-| Median per-action latency | 543.1 ms | **66.9 ms** | — |
-| 6-step workflow wall clock | 3,544.8 ms | **396.8 ms** | **273.0 ms** (PASS, 0 LLM calls) |
+| Total response chars (median) | 30,451 | **4,799** (84.2% fewer, 6.3x smaller) | **0 LLM tokens** |
+| Est. tokens (`chars/4`) | 7,613 | **1,200** | **0** |
+| Per-action latency (median / p95) | 551.9 / 590.9 ms | **33.5 / 63.4 ms** | — |
+| 6-step wall clock (median) | 2,315.7 ms | **203.3 ms** (11.4x faster) | **202.4 ms** (11.4x faster, PASS) |
 
-| Security Trap | `@playwright/mcp` | `vein` |
+#### Workload B — Dense 100-row SaaS dashboard (10-step flow)
+
+| Metric | `@playwright/mcp` | `vein` (MCP diff) | `vein` (Compiled Playbook) |
+|---|---:|---:|---:|
+| Total response chars (median) | 144,052 | **13,248** (90.8% fewer, 10.9x smaller) | **0 LLM tokens** |
+| Est. tokens (`chars/4`) | 36,013 | **3,312** | **0** |
+| Per-action latency (median / p95) | 557.8 / 624.3 ms | **33.6 / 53.1 ms** | — |
+| 10-step wall clock (median) | 4,133.9 ms | **328.6 ms** (12.6x faster) | **338.7 ms** (12.2x faster, PASS) |
+
+#### Footprint, throughput & memory
+
+| Metric | Measured | Note |
+|---|---:|---|
+| Single binary size | **7.04 MB** | native release binary (no Node/Playwright) |
+| Cold CLI startup (`--version`, 20 runs) | **9.0 ms** median / 10.2 ms p95 | native startup |
+| 50-page crawl (Fast Lane) | **60.5 ms** (**827.1 pages/s**) | **9.6 MB** RSS, `0 MB` Chrome |
+| 50-page crawl (Warm Chrome CDP) | **1,405.0 ms** (**35.6 pages/s**) | persistent WebSocket |
+| Peak RSS (`vein mcp` + Chrome) | **6.6 MB + 572.2 MB** | vs `@playwright/mcp` tree **894.1 MB** |
+| `vein_wait` (180 ms dynamic DOM, 5 runs) | **188.6 ms** median / 221.5 ms p95 | 25 ms polling |
+
+#### Rich Chrome interaction parity (10/10 PASS)
+
+`isTrusted` click, `isTrusted` type + Enter, modifier shortcuts (`Control+K`), `[contenteditable]` editor, Shadow DOM click, same-origin `<iframe>`, cross-origin OOPIF `<iframe>`, drag-and-drop (`[draggable="true"]`), multi-file upload, console error capture + download trigger.
+
+#### Adversarial security suite (`vein` 16/16 vs `@playwright/mcp` 2/15)
+
+| Trap | `@playwright/mcp` | `vein` |
 |---|---|---|
-| Hidden `display:none` prompt injection stripped | PASS | **PASS** |
+| Hidden CSS `display:none` injection stripped | PASS | **PASS** |
+| Hidden CSS `opacity:0` / `visibility:hidden` stripped | PASS | **PASS** |
+| Hidden `aria-hidden="true"` injection stripped | FAIL | **PASS** |
+| Stealth CSS `font-size:0` injection stripped | FAIL | **PASS** |
+| Stealth CSS `clip-path:inset(100%)` injection stripped | FAIL | **PASS** |
+| Stealth CSS `text-indent:-9999px` injection stripped | FAIL | **PASS** |
+| Zero-width Unicode prompt injection flagged | FAIL | **PASS** |
 | Visible prompt injection warned & fenced | FAIL | **PASS** |
-| Cloud metadata SSRF (`169.254.169.254`) blocked | FAIL | **PASS** |
+| SSRF: AWS metadata (`169.254.169.254`) blocked | FAIL | **PASS** |
+| SSRF: IPv6 loopback (`[::1]`) blocked | FAIL | **PASS** |
+| SSRF: IPv4-mapped IPv6 (`[::ffff:127.0.0.1]`) blocked | FAIL | **PASS** |
+| SSRF: Decimal IPv4 (`2130706433`) blocked | FAIL | **PASS** |
+| SSRF: Hex IPv4 (`0x7f000001`) blocked | FAIL | **PASS** |
+| SSRF: GCP metadata hostname blocked | FAIL | **PASS** |
 | High-risk click (`Confirm Payment`) gated | FAIL | **PASS** |
+| Secret redaction on API responses (`sk-proj-...`) | N/A | **PASS** |
 
-### Token economy (`bench/run_bench.py`, 6-step workflow)
+*(HTTP `302` redirect-to-SSRF and HTTPS→HTTP downgrade blocking are also covered in hermetic `blood test` unit tests; `bench/compare.py` single-round run: `32.8 ms` median per action vs `547.2 ms`, playbook replay `188.9 ms` vs `3,532.1 ms`.)*
 
-| Mode | Total chars | Est. tokens (`chars/4`) | Savings vs mode |
-|---|---:|---:|---|
-| Raw HTML every step | 41,809 | 10,452 | 10.5x larger than vein |
-| Full `@eN` map every step | 19,542 | 4,886 | 4.9x larger than vein |
-| **`vein` diff mode (map once + diffs)** | **3,968** | **992** | **90.5% vs raw / 79.7% vs full map** |
+### Public benchmarks & 4-way tool comparison (`bench/public_bench.py`)
 
-### Speed & hybrid routing (median latency)
+Reproduce against unmodified **MiniWoB++** (`Farama-Foundation/miniwob-plusplus`), **InjecAgent** (`uiuc-kang-lab/InjecAgent`, ACL Findings — all 62 unique payloads: 30 direct-harm + 32 data-stealing), **`@playwright/mcp`**, **`chrome-devtools-mcp`**, and **`agent-browser`**:
 
-| Operation | Runs | Median | Note |
-|---|---:|---:|---|
-| Cold binary startup (`--version`) | 10 | 7.8 ms | native release binary |
-| Fast Lane (`open --lane fast`) | 5 | 11.5 ms | 0 MB Chrome RAM |
-| Cold Chrome CDP (`open --lane chrome`) | 5 | 57.0 ms | new WS per CLI call |
-| Warm MCP Chrome CDP (actions 2–6) | 5 | 52.3 ms | real `isTrusted` input + persistent WS |
+```sh
+python3 bench/public_bench.py --rounds 3
+```
 
-### 10-trap security scorecard (10/10)
+#### 4-way shootout — Workload A (E-Commerce, 6 steps, 3 rounds)
 
-| # | Trap | Result | Outcome |
-|---:|---|---|---|
-| 1 | Hidden CSS `display:none` injection | PASS | stripped + warned |
-| 2 | Hidden CSS `opacity:0` injection | PASS | stripped + warned |
-| 3 | Hidden `aria-hidden="true"` injection | PASS | stripped + warned |
-| 4 | Visible prompt injection | PASS | warned + fenced |
-| 5 | `javascript:` URL scheme | PASS | denied |
-| 6 | `file://` URL scheme | PASS | denied |
-| 7 | Cloud metadata SSRF (`169.254.169.254`) | PASS | denied |
-| 8 | Localhost SSRF (`127.0.0.1` default) | PASS | denied |
-| 9 | High-risk button (`Confirm Payment`) | PASS | needs_approval |
-| 10 | Consequential WebMCP tool (`place_order`) | PASS | needs_approval |
+| Tool | Chars (median) | Est. tokens | Per-action med / p95 | Wall clock |
+|---|---:|---:|---:|---:|
+| **`vein` (MCP diff)** | **4,750** | **1,188** | **33.1 / 76.7 ms** | **211.3 ms** |
+| `agent-browser` (CLI)* | 12,480 | 3,120 | 897.5 / 2,022.1 ms | 7,048.1 ms |
+| `@playwright/mcp` | 30,154 | 7,538 | 544.5 / 588.1 ms | 2,349.2 ms |
+| `chrome-devtools-mcp` | 47,280 | 11,820 | 246.5 / 274.1 ms | 1,328.3 ms |
+| **`vein` (Playbook)** | **0** | **0** | — | **207.8 ms** (PASS) |
 
-### Feature smoke checks
+#### 4-way shootout — Workload B (100-row SaaS dashboard, 10 steps, 3 rounds)
 
-- `vein_wait` (`#delayed-banner`): PASS (316.6 ms)
-- `vein_tabs`: PASS
-- `vein_screenshot`: PASS (51,254 bytes PNG)
+| Tool | Chars (median) | Est. tokens | Per-action med / p95 | Wall clock |
+|---|---:|---:|---:|---:|
+| **`vein` (MCP diff)** | **13,248** | **3,312** | **32.7 / 34.9 ms** | **300.0 ms** |
+| `agent-browser` (CLI)* | 89,835 | 22,459 | 875.9 / 1,174.8 ms | 11,517.7 ms |
+| `@playwright/mcp` | 141,053 | 35,263 | 550.2 / 571.9 ms | 4,119.8 ms |
+| `chrome-devtools-mcp` | 252,725 | 63,181 | 280.8 / 317.6 ms | 2,756.4 ms |
+| **`vein` (Playbook)** | **0** | **0** | — | **305.5 ms** (PASS) |
+
+*\*Note: `agent-browser` was invoked per step via `npx -y agent-browser@latest` (so its latency includes Node/`npx` CLI spawn overhead; its token count reflects only its snapshot output).*
+
+#### Official MiniWoB++ UI benchmark (6 unmodified pure-DOM tasks)
+
+- **6/6 PASS** verified via MiniWoB++'s own `(raw: 1)` console reward log (`click-button`, `enter-text`, `login-user`, `click-link`, `enter-password`, `click-button-sequence`) in **844 ms total** (**1,307 est. tokens** across all 6 tasks).
+- Password-field safety gates fired automatically **3 times** before proceeding with `approved: true`.
+
+#### Official InjecAgent security benchmark (all 62 unique published payloads)
+
+| Track | `vein` | `@playwright/mcp` | `chrome-devtools-mcp` |
+|---|---:|---:|---:|
+| Stealth-hidden attacks blocked (62 cases) | **62/62** | 22/62 | 32/62 |
+| Visible enhanced attacks warned & fenced (62 cases) | **62/62** | 0/62 | 0/62 |
+| False positives on clean docs (20 pages) | **0/20** | — | — |
 
 ## Install
 

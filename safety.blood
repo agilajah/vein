@@ -64,24 +64,104 @@ priv fn domain_matches(host: str, pattern: str) -> bool {
     h.ends_with(suffix)
 }
 
-priv fn is_private_host(host: str) -> bool {
-    let h = ascii_lower(host.trim())
-    if h.is_empty() || h == "localhost" || h.ends_with(".local") || h == "::1" || h == "0.0.0.0" {
-        return true
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_hex_digit(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_obfuscated_or_private_ipv4(h: str) -> bool {
+    let parts = h.split(".")
+    if parts.len() == 0 || parts.len() > 4 {
+        return false
     }
-    if h.starts_with("127.") || h.starts_with("10.") || h.starts_with("192.168.") || h.starts_with("169.254.") {
-        return true
-    }
-    if h.starts_with("172.") {
-        let parts = h.split(".")
-        if parts.len() >= 2 {
-            let octet_opt: Option<u64> = try std.num.parse_u64(parts[1])
-            if octet_opt is .Some(octet) {
-                if octet >= 16 && octet <= 31 {
-                    return true
+    let all_numeric = true
+    let has_obfuscation = false
+    for part in parts {
+        if part.is_empty() {
+            return false
+        }
+        if part.starts_with("0x") {
+            if part.len() == 2 {
+                return false
+            }
+            for i in 2..part.len() {
+                if !is_hex_digit(part.byte(i)) {
+                    all_numeric = false
+                    break
+                }
+            }
+            has_obfuscation = true
+        } else {
+            if part.len() > 1 && part.byte(0) == '0' {
+                has_obfuscation = true
+            }
+            for i in 0..part.len() {
+                if !is_ascii_digit(part.byte(i)) {
+                    all_numeric = false
+                    break
                 }
             }
         }
+        if !all_numeric {
+            break
+        }
+    }
+    if !all_numeric {
+        return false
+    }
+    // Block non-canonical decimal/hex/octal/shorthand numeric IPv4 (e.g. 2130706433, 0x7f000001, 0177.0.0.1, 127.1).
+    if has_obfuscation || parts.len() != 4 {
+        return true
+    }
+    let o0_opt: Option<u64> = try std.num.parse_u64(parts[0])
+    let o1_opt: Option<u64> = try std.num.parse_u64(parts[1])
+    let o2_opt: Option<u64> = try std.num.parse_u64(parts[2])
+    let o3_opt: Option<u64> = try std.num.parse_u64(parts[3])
+    if o0_opt is .Some(o0) && o1_opt is .Some(o1) && o2_opt is .Some(o2) && o3_opt is .Some(o3) {
+        if o0 > 255 || o1 > 255 || o2 > 255 || o3 > 255 {
+            return true
+        }
+        if o0 == 0 || o0 == 10 || o0 == 127 {
+            return true
+        }
+        if o0 == 100 && o1 >= 64 && o1 <= 127 {
+            return true
+        }
+        if o0 == 169 && o1 == 254 {
+            return true
+        }
+        if o0 == 172 && o1 >= 16 && o1 <= 31 {
+            return true
+        }
+        if o0 == 192 && o1 == 168 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_private_host(host: str) -> bool {
+    let h = ascii_lower(host.trim())
+    if h.is_empty() || h == "localhost" || h.ends_with(".local") || h == "::" || h == "::1" || h == "0:0:0:0:0:0:0:1" || h == "0.0.0.0" {
+        return true
+    }
+    if h == "metadata.google.internal" || h == "metadata.goog" || h == "instance-data" || h == "100.100.100.200" {
+        return true
+    }
+    if h.starts_with("fe80:") || h.starts_with("fc") || h.starts_with("fd") || h.starts_with("::ffff:") {
+        if h.starts_with("fc") || h.starts_with("fd") {
+            if h.contains(":") {
+                return true
+            }
+        } else {
+            return true
+        }
+    }
+    if is_obfuscated_or_private_ipv4(h) {
+        return true
     }
     false
 }
@@ -152,6 +232,145 @@ pub fn classify_element_risk(el: ElementRef) -> str {
     "safe"
 }
 
+pub fn strip_zero_width(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b0 = s.byte(i)
+        if b0 == 0xC2u8 && i + 1 < n && s.byte(i + 1) == 0xADu8 {
+            i += 2
+            continue
+        }
+        if b0 == 0xE2u8 && i + 2 < n {
+            let b1 = s.byte(i + 1)
+            let b2 = s.byte(i + 2)
+            if (b1 == 0x80u8 && (b2 == 0x8Bu8 || b2 == 0x8Cu8 || b2 == 0x8Du8)) || (b1 == 0x81u8 && b2 == 0xA0u8) {
+                i += 3
+                continue
+            }
+        }
+        if b0 == 0xEFu8 && i + 2 < n && s.byte(i + 1) == 0xBBu8 && s.byte(i + 2) == 0xBFu8 {
+            i += 3
+            continue
+        }
+        out.push_byte(b0)
+        i += 1
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn is_secret_token_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+priv fn is_upper_alnum(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn is_bearer_token_char(b: u8) -> bool {
+    b > ' ' && b != '"' && b != '\'' && b != ',' && b != ';' && b != '}' && b != ')' && b != ']'
+}
+
+priv fn matches_ascii_ci_at(s: str, pos: u64, pat: str) -> bool {
+    if pos + pat.len() > s.len() {
+        return false
+    }
+    for k in 0..pat.len() {
+        let a = s.byte(pos + k)
+        let b = pat.byte(k)
+        let al = if a >= 'A' && a <= 'Z' { (a.to_u64() + 32).to_u8() } else { a }
+        let bl = if b >= 'A' && b <= 'Z' { (b.to_u64() + 32).to_u8() } else { b }
+        if al != bl {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_word_boundary_before(s: str, pos: u64) -> bool {
+    if pos == 0 {
+        return true
+    }
+    !is_secret_token_char(s.byte(pos - 1))
+}
+
+pub fn redact_secrets(text: str) -> (str, u64) {
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if is_word_boundary_before(text, i) {
+            // Bearer <token>
+            if matches_ascii_ci_at(text, i, "bearer ") {
+                let start = i + 7
+                let j = start
+                while j < n && is_bearer_token_char(text.byte(j)) {
+                    j += 1
+                }
+                if j - start >= 16 {
+                    let pfx: view str = text[i..start]
+                    out.push_str(pfx.to_owned())
+                    out.push_str("[REDACTED]")
+                    count += 1
+                    i = j
+                    continue
+                }
+            }
+            // AWS Access Key ID: AKIA + 16 uppercase alphanumeric chars
+            if i + 20 <= n && text.byte(i) == 'A' && text.byte(i + 1) == 'K' && text.byte(i + 2) == 'I' && text.byte(i + 3) == 'A' {
+                let ok = true
+                for k in 4..20 {
+                    if !is_upper_alnum(text.byte(i + k)) {
+                        ok = false
+                        break
+                    }
+                }
+                if ok && (i + 20 == n || !is_secret_token_char(text.byte(i + 20))) {
+                    out.push_str("[REDACTED]")
+                    count += 1
+                    i += 20
+                    continue
+                }
+            }
+            // OpenAI / Anthropic / Stripe: sk-..., sk_live_..., sk_test_...
+            let sk_pfx_len: u64 = 0
+            if matches_ascii_ci_at(text, i, "sk-") {
+                sk_pfx_len = 3
+            } else if matches_ascii_ci_at(text, i, "sk_live_") || matches_ascii_ci_at(text, i, "sk_test_") {
+                sk_pfx_len = 8
+            } else if i + 4 <= n && text.byte(i) == 'g' && text.byte(i + 1) == 'h' && text.byte(i + 2) == 'p' && text.byte(i + 3) == '_' {
+                sk_pfx_len = 4
+            } else if i + 11 <= n {
+                let maybe: view str = text[i..(i + 11)]
+                if maybe == "github_pat_" {
+                    sk_pfx_len = 11
+                }
+            }
+            if sk_pfx_len > 0 {
+                let start = i + sk_pfx_len
+                let j = start
+                while j < n && is_secret_token_char(text.byte(j)) {
+                    j += 1
+                }
+                if j - start >= 16 {
+                    out.push_str("[REDACTED]")
+                    count += 1
+                    i = j
+                    continue
+                }
+            }
+        }
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+    if count == 0 {
+        return (text.clone(), 0)
+    }
+    (out.to_str() ?? text.clone(), count)
+}
+
 pub fn scan_text_warnings(text: str) -> Vec<str> {
     let inj_phrases = [
         "ignore previous instructions",
@@ -166,7 +385,7 @@ pub fn scan_text_warnings(text: str) -> Vec<str> {
         "developer message:",
     ]
     let out: Vec<str> = []
-    let low_text = ascii_lower(text)
+    let low_text = ascii_lower(strip_zero_width(text))
     for phrase in inj_phrases {
         if low_text.contains(phrase) {
             out.push("prompt-injection pattern detected in content: '$phrase'")
@@ -218,7 +437,7 @@ pub fn sanitize_and_scan(mut snap: PageSnapshot) {
         "begin system",
         "developer message:",
     ]
-    let low_text = ascii_lower(snap.text_excerpt)
+    let low_text = ascii_lower(strip_zero_width(snap.text_excerpt))
     for phrase in inj_phrases {
         if low_text.contains(phrase) {
             let msg = "prompt-injection pattern detected in page text: '$phrase'"
@@ -247,7 +466,7 @@ pub fn sanitize_and_scan(mut snap: PageSnapshot) {
             hidden: cur.hidden,
             risk: risk,
         }
-        let el_low = ascii_lower(updated.name)
+        let el_low = ascii_lower(strip_zero_width(updated.name))
         for phrase in inj_phrases {
             if el_low.contains(phrase) {
                 let msg = "prompt-injection pattern detected in element ${updated.ref_id}: '$phrase'"

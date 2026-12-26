@@ -429,7 +429,7 @@ pub fn open_url_warm(
             }
         }
     } else {
-        match (try fast_fetch_page(url, ts)) {
+        match (try fast_fetch_page_with_policy(url, pol, ts)) {
             .Err(e) => (.Err(e.message), move warm_cdp)
             .Ok(fast_snap) => {
                 if lane_mode == "auto" && fast_snap.needs_js_hint {
@@ -595,7 +595,7 @@ priv fn perform_action_warm_impl(
             .RequireApproval { reason, risk: r } => return (error_result(ErrorSpec { session_id: session_id.clone(), status: "needs_approval", message: reason, risk: r }), move warm_cdp)
             .Allow => ()
         }
-        match (try fast_fetch_page(next_url, ts)) {
+        match (try fast_fetch_page_with_policy(next_url, pol, ts)) {
             .Ok(s) => (.Ok(("followed link $target -> $next_url", move s)), move warm_cdp)
             .Err(e) => (.Err(e.message), move warm_cdp)
         }
@@ -1089,8 +1089,12 @@ pub fn api_call_warm(
     match move call_res {
         .Err(e) => (ApiCallResult { ok: false, status: "error", message: e.message, url: resolved_url, method: method.clone() }, move next_warm)
         .Ok(r) => {
-            let warns = scan_text_warnings(r.body)
-            let fenced = if r.body.is_empty() { "" } else { fence_untrusted_text(r.body) }
+            let (clean_body, redacted_count) = redact_secrets(r.body)
+            let warns = scan_text_warnings(clean_body)
+            if redacted_count > 0 {
+                warns.push("redacted $redacted_count potential secret(s) from API response")
+            }
+            let fenced = if clean_body.is_empty() { "" } else { fence_untrusted_text(clean_body) }
             (ApiCallResult {
                 ok: r.ok,
                 status: r.status,
@@ -1104,6 +1108,34 @@ pub fn api_call_warm(
             }, move next_warm)
         }
     }
+}
+
+pub fn filter_and_redact_console(logs: [ConsoleEntry], errors_only: bool) -> Vec<ConsoleEntry> {
+    let out: Vec<ConsoleEntry> = []
+    for entry in logs {
+        if !errors_only || entry.level == "error" || entry.level == "warn" {
+            let (clean_msg, _) = redact_secrets(entry.message)
+            out.push(ConsoleEntry {
+                level: entry.level.clone(),
+                message: clean_msg,
+                source: entry.source.clone(),
+            })
+        }
+    }
+    out
+}
+
+pub fn render_console_logs(url: str, logs: [ConsoleEntry], errors_only: bool) -> str {
+    let filtered = filter_and_redact_console(logs, errors_only)
+    if filtered.len() == 0 {
+        return "No console messages recorded on $url."
+    }
+    let lines: Vec<str> = ["CONSOLE (${filtered.len()}):"]
+    for entry in filtered {
+        let src = if entry.source.is_empty() { "" } else { " (${entry.source})" }
+        lines.push("  [${entry.level}] ${entry.message}$src")
+    }
+    std.text.join(lines, "\n")
 }
 
 pub fn render_api_call_result(r: ApiCallResult) -> str {

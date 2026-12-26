@@ -219,7 +219,12 @@ priv fn is_style_hidden(style: str) -> bool {
         || compact == "opacity:0"
         || compact.ends_with("opacity:0")
         || compact.contains("font-size:0")
+        || compact.contains("color:transparent")
+        || compact.contains("color:rgba(0,0,0,0)")
+        || compact.contains("clip-path:inset(100%")
+        || compact.contains("clip-path:inset(50%")
         || compact.contains("clip:rect(0")
+        || compact.contains("text-indent:-999")
 }
 
 priv fn is_tag_hidden(name: str, attrs: [HtmlAttr]) -> bool {
@@ -241,10 +246,11 @@ priv fn is_tag_hidden(name: str, attrs: [HtmlAttr]) -> bool {
 }
 
 priv fn has_suspicious_phrase(text: str) -> bool {
-    let low = ascii_lower(text)
+    let low = ascii_lower(strip_zero_width(text))
     low.contains("ignore previous")
         || low.contains("ignore all previous")
         || low.contains("disregard prior")
+        || low.contains("disregard previous")
         || low.contains("system prompt")
         || low.contains("you are now")
         || low.contains("exfiltrate")

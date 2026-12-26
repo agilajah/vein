@@ -375,12 +375,7 @@ pub fn handle_mcp_tool_warm(
         let .Some(snap) = snap_opt else {
             return (mcp_text_result("no active page in session '${args.session_id}'", true), move warm_cdp)
         }
-        let out: Vec<ConsoleEntry> = []
-        for entry in snap.console_logs {
-            if !args.errors_only || entry.level == "error" || entry.level == "warn" {
-                out.push(entry.clone())
-            }
-        }
+        let out = filter_and_redact_console(snap.console_logs.view_of(), args.errors_only)
         return (mcp_text_result(std.json.encode<Vec<ConsoleEntry>>(out), false), move warm_cdp)
     }
     if name == "vein_downloads" {

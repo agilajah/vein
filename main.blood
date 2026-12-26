@@ -607,22 +607,11 @@ pub fn main() -> u8 {
                         std.sys.Stdio.eprintln("no active page in session '${opts.session}'")
                         return 1u8
                     }
-                    let out: Vec<ConsoleEntry> = []
-                    for entry in snap.console_logs {
-                        if !opts.errors_only || entry.level == "error" || entry.level == "warn" {
-                            out.push(entry.clone())
-                        }
-                    }
                     if opts.json_out {
+                        let out = filter_and_redact_console(snap.console_logs.view_of(), opts.errors_only)
                         println_out(std.json.encode<Vec<ConsoleEntry>>(out))
-                    } else if out.len() == 0 {
-                        println_out("No console messages recorded on ${snap.url}.")
                     } else {
-                        println_out("CONSOLE (${out.len()}):")
-                        for entry in out {
-                            let src = if entry.source.is_empty() { "" } else { " (${entry.source})" }
-                            println_out("  [${entry.level}] ${entry.message}$src")
-                        }
+                        println_out(render_console_logs(snap.url, snap.console_logs.view_of(), opts.errors_only))
                     }
                     return 0u8
                 }
