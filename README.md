@@ -351,3 +351,7 @@ Add `vein` to any MCP client config:
 ## Status & security note
 
 Blood `0.0.19` is early pre-alpha, and its built-in TLS stack is unaudited. Use the `chrome` lane for sensitive real-world HTTPS logins, cookies, and transactions.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
