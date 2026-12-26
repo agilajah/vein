@@ -28,6 +28,8 @@ priv struct CliOpts {
     errors_only: bool = false
     marks: bool = false
     block_media: bool = false
+    markdown: bool = false
+    fallback_chrome: bool = false
     all_tools: bool = false
     offset: u64 = 0u64
     max_chars: u64 = 6000u64
@@ -160,6 +162,12 @@ priv fn parse_cli_opts(args: [str], start: u64) -> CliOpts {
         } else if a == "--block-media" {
             opts.block_media = true
             i += 1
+        } else if a == "--markdown" || a == "--md" {
+            opts.markdown = true
+            i += 1
+        } else if a == "--fallback-chrome" {
+            opts.fallback_chrome = true
+            i += 1
         } else if a == "--all-tools" {
             opts.all_tools = true
             i += 1
@@ -232,15 +240,15 @@ priv fn println_out(s: str) needs { std.sys.Stdio } {
 
 priv fn print_help() needs { std.sys.Stdio } {
     println_out("""
-    vein 0.5.0 — hybrid agentic browser engine
+    vein 0.6.0 — hybrid agentic browser engine
 
     Usage:
-      vein open <url> [--session ID] [--profile NAME] [--lane auto|fast|chrome] [--block-media] [--cdp URL] [--allow-private] [--text] [--json] [--db PATH]
+      vein open <url> [--session ID] [--profile NAME] [--lane auto|fast|chrome] [--block-media] [--markdown] [--cdp URL] [--allow-private] [--text] [--json] [--db PATH]
       vein map [--session ID] [--text] [--json] [--db PATH]
-      vein read [--offset N] [--max-chars N] [--session ID] [--db PATH]
+      vein read [--markdown] [--offset N] [--max-chars N] [--session ID] [--db PATH]
       vein find <query> [--role ROLE] [--session ID] [--db PATH]
       vein do <json_steps> [--approve] [--session ID] [--profile NAME] [--cdp URL] [--json] [--db PATH]
-      vein fetch-many <url1> [url2 ...] [--query Q] [--max-chars N] [--concurrency N] [--allow-private] [--json] [--db PATH]
+      vein fetch-many <url1> [url2 ...] [--query Q] [--max-chars N] [--concurrency N] [--fallback-chrome] [--allow-private] [--json] [--db PATH]
       vein skill save <name> [--param k=v] [--desc TEXT] [--domain D] | list [--domain D] | run <name> [--var k=v] [--approve] | delete <name>
       vein attach [--port N] [--cdp URL] [--db PATH]
       vein detach [--db PATH]
@@ -286,7 +294,7 @@ pub fn main() -> u8 {
             return 0u8
         }
         if args[0] == "--version" || args[0] == "-V" {
-            println_out("vein 0.5.0")
+            println_out("vein 0.6.0")
             return 0u8
         }
         let cmd = args[0]
@@ -327,9 +335,9 @@ pub fn main() -> u8 {
                     .Some(au) => "\"${escape_json_str(au)}\""
                     .None => "null"
                 }
-                println_out("{\"version\":\"0.5.0\",\"db_path\":\"${escape_json_str(db_path)}\",\"engines\":{\"chrome\":$c_json,\"lightpanda\":$l_json,\"blood_browser\":$b_json},\"running_cdp\":$r_json,\"attached_cdp\":$a_json}")
+                println_out("{\"version\":\"0.6.0\",\"db_path\":\"${escape_json_str(db_path)}\",\"engines\":{\"chrome\":$c_json,\"lightpanda\":$l_json,\"blood_browser\":$b_json},\"running_cdp\":$r_json,\"attached_cdp\":$a_json}")
             } else {
-                println_out("vein 0.5.0 doctor")
+                println_out("vein 0.6.0 doctor")
                 println_out("  db:            $db_path")
                 let c_disp = if chrome_bin.is_empty() { "(not found)" } else { chrome_bin }
                 let l_disp = if lp_bin.is_empty() { "(not found — optional)" } else { lp_bin }
@@ -487,16 +495,25 @@ pub fn main() -> u8 {
                 }
                 if cmd == "fetch-many" {
                     if opts.positionals.len() == 0 {
-                        std.sys.Stdio.eprintln("usage: vein fetch-many <url1> [url2 ...] [--query Q] [--max-chars N] [--concurrency N] [--allow-private]")
+                        std.sys.Stdio.eprintln("usage: vein fetch-many <url1> [url2 ...] [--query Q] [--max-chars N] [--concurrency N] [--fallback-chrome] [--allow-private]")
                         return 2u8
                     }
                     let pol = default_policy()
                     if opts.allow_private {
                         pol.block_private_ips = false
                     }
+                    let cdp_opts = OpenCdpOpts {
+                        cdp_url: opts.cdp,
+                        auto_start: opts.cdp.is_none(),
+                        profile: profile,
+                        headed: opts.headed,
+                        engine: engine,
+                        block_media: opts.block_media,
+                    }
                     let t0 = now_millis()
                     let mc = if opts.max_chars == 6000u64 { 1200u64 } else { opts.max_chars }
-                    let items = fast_fetch_many_with_policy(opts.positionals.view_of(), pol, opts.query, mc, opts.concurrency, t0)
+                    let (items, warm) = fetch_many_hybrid_warm(opts.positionals.view_of(), pol, opts.query, mc, opts.concurrency, opts.fallback_chrome, cdp_opts, .None, t0)
+                    close_optional_cdp(move warm)
                     let elapsed = now_millis() - t0
                     if opts.json_out {
                         println_out(std.json.encode<Vec<FetchManyItem>>(items))
@@ -830,6 +847,12 @@ pub fn main() -> u8 {
                     }
                     let (res, warm) = open_url_warm(opts.session, opts.positionals[0], opts.lane, open_opts, opts.allow_private, opts.include_text, .None)
                     close_optional_cdp(move warm)
+                    if res.ok && opts.markdown {
+                        let snap_opt: Option<PageSnapshot> = match (try latest_snapshot(opts.session)) { .Ok(o) => o, .Err(_) => .None }
+                        if snap_opt is .Some(snap) {
+                            res.rendered_map = render_snapshot_markdown(snap, opts.offset, opts.max_chars)
+                        }
+                    }
                     if opts.json_out {
                         println_out(std.json.encode<ActionResult>(res))
                     } else {
@@ -856,7 +879,11 @@ pub fn main() -> u8 {
                         std.sys.Stdio.eprintln("no active page in session '${opts.session}'")
                         return 1u8
                     }
-                    println_out(render_snapshot_read(snap, opts.offset, opts.max_chars))
+                    if opts.markdown {
+                        println_out(render_snapshot_markdown(snap, opts.offset, opts.max_chars))
+                    } else {
+                        println_out(render_snapshot_read(snap, opts.offset, opts.max_chars))
+                    }
                     return 0u8
                 }
                 if cmd == "find" {

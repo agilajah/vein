@@ -1701,3 +1701,82 @@ pub fn handoff_resume_warm(
     }
     (res, .Some(move cdp))
 }
+
+pub fn fetch_many_hybrid_warm(
+    urls: [str],
+    policy: Policy,
+    query: str,
+    max_chars_per_url: u64,
+    max_in_flight: u64,
+    fallback_chrome: bool,
+    cdp_opts: OpenCdpOpts,
+    move warm_cdp: Option<CdpSession>,
+    now_ms: i64,
+) -> (Vec<FetchManyItem>, Option<CdpSession>) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup } {
+    let results = fast_fetch_many_with_policy(urls, policy, query, max_chars_per_url, max_in_flight, now_ms)
+    if !fallback_chrome {
+        return (results, move warm_cdp)
+    }
+    let per_url_cap = if max_chars_per_url == 0 {
+        1200u64
+    } else if max_chars_per_url > 4000 {
+        4000u64
+    } else {
+        max_chars_per_url
+    }
+    let rescue_indices: Vec<u64> = []
+    for i in 0..results.len() {
+        if rescue_indices.len() >= 15 {
+            break
+        }
+        let it = results[i]
+        let is_fast_err = !it.ok && it.status == "error"
+        let is_js_shell = it.ok && it.needs_js_hint
+        if is_fast_err || is_js_shell {
+            rescue_indices.push(i)
+        }
+    }
+    if rescue_indices.len() == 0 {
+        return (results, move warm_cdp)
+    }
+    let cdp_base_res = try resolve_or_autostart_cdp_engine(cdp_opts.cdp_url, cdp_opts.engine, cdp_opts.profile, cdp_opts.headed)
+    let cdp_base = match cdp_base_res {
+        .Ok(b) => b
+        .Err(_) => return (results, move warm_cdp)
+    }
+    let (conn_res, _) = take_or_connect_cdp(cdp_base, .None, move warm_cdp)
+    let cdp = match move conn_res {
+        .Ok(c) => move c
+        .Err(_) => return (results, .None)
+    }
+    if cdp_opts.block_media {
+        let _ = cdp_session_set_block_media(mut cdp, true)
+    }
+    for ridx in rescue_indices {
+        let target_url = results[ridx].url.clone()
+        match check_url_policy(target_url, policy) {
+            .Allow => ()
+            _ => continue
+        }
+        let snap_res = try cdp_session_open_and_snapshot(mut cdp, target_url.clone(), now_ms)
+        if snap_res is .Ok(snap) {
+            sanitize_and_scan(mut snap)
+            let final_u = if snap.url.is_empty() { target_url.clone() } else { snap.url.clone() }
+            let ex = extract_fetch_query_excerpt(snap.text_excerpt, query, per_url_cap)
+            let rescued = FetchManyItem {
+                url: target_url,
+                final_url: final_u,
+                ok: true,
+                status: "ok",
+                lane: "chrome",
+                title: snap.title,
+                error: "",
+                warnings: snap.warnings,
+                excerpt: ex,
+                needs_js_hint: false,
+            }
+            let _ = try Vec.replace(mut results, ridx, move rescued)
+        }
+    }
+    (results, .Some(move cdp))
+}

@@ -78,7 +78,7 @@ priv fn build_fast_get_request(
     let r = http.ClientRequest.get(url)
         .with_timeout(timeout)
         .with_max_response_bytes(max_bytes)
-    let r = r.with_header("User-Agent", "vein/0.5.0")?
+    let r = r.with_header("User-Agent", "vein/0.6.0")?
     let r = r.with_header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")?
     let r = r.with_header("Accept-Language", "en-US,en;q=0.9")?
     r
@@ -167,11 +167,25 @@ pub struct FetchManyItem {
     pub final_url: str = ""
     pub ok: bool = false
     pub status: str = ""
+    pub lane: str = "fast"
     pub title: str = ""
     pub error: str = ""
     pub warnings: Vec<str> = []
     pub excerpt: str = ""
     pub needs_js_hint: bool = false
+}
+
+pub fn is_retryable_fetch_error(err: str) -> bool {
+    let low = ascii_lower(err)
+    low.contains("timed out")
+        || low.contains("connection reset")
+        || low.contains("broken pipe")
+        || low.contains("unexpected eof")
+        || low.contains("did not complete")
+}
+
+pub fn extract_fetch_query_excerpt(text: str, query: str, max_chars: u64) -> str {
+    extract_query_excerpt(text, query, max_chars)
 }
 
 priv fn extract_query_excerpt(text: str, query: str, max_chars: u64) -> str {
@@ -287,6 +301,7 @@ pub fn fast_fetch_many_with_policy(
     }
 
     let timeout = http.ClientTimeout { connect_ms: 4_000, headers_ms: 6_000, total_ms: 8_000, idle_ms: 3_500 }
+    let retry_indices: Vec<u64> = []
     for hop in 0..3 {
         if pending_indices.len() == 0 {
             break
@@ -314,6 +329,7 @@ pub fn fast_fetch_many_with_policy(
                             url: urls[pending_indices[k]].trim(),
                             ok: false,
                             status: "error",
+                            lane: "fast",
                             error: "invalid header: ${std.text.show(err)}",
                         }
                         let _ = try Vec.replace(mut results, pending_indices[k], move item)
@@ -328,135 +344,296 @@ pub fn fast_fetch_many_with_policy(
             let batch_res = http.Client.execute_all(reqs.view_of(), in_flight)
 
             let rem = active_indices.len()
-        while rem > 0 {
-            rem -= 1
-            let orig_idx = active_indices[rem]
-            let cur_u = active_urls[rem].clone()
-            let res_opt: Option<Result<http.ClientResponse, http.ClientError>> = try batch_res.pop()
-            let .Some(one_res) = res_opt else { continue }
-            match move one_res {
-                .Err(ce) => {
-                    let item = FetchManyItem {
-                        url: urls[orig_idx].trim(),
-                        ok: false,
-                        status: "error",
-                        error: ce.describe(),
+            while rem > 0 {
+                rem -= 1
+                let orig_idx = active_indices[rem]
+                let cur_u = active_urls[rem].clone()
+                let res_opt: Option<Result<http.ClientResponse, http.ClientError>> = try batch_res.pop()
+                let .Some(one_res) = res_opt else { continue }
+                match move one_res {
+                    .Err(ce) => {
+                        let desc = ce.describe()
+                        if hop == 0 && is_retryable_fetch_error(desc) {
+                            retry_indices.push(orig_idx)
+                        }
+                        let item = FetchManyItem {
+                            url: urls[orig_idx].trim(),
+                            ok: false,
+                            status: "error",
+                            lane: "fast",
+                            error: desc,
+                        }
+                        let _ = try Vec.replace(mut results, orig_idx, move item)
                     }
-                    let _ = try Vec.replace(mut results, orig_idx, move item)
-                }
-                .Ok(resp) => {
-                    if is_redirect_status(resp.status) {
-                        let loc_opt = resp.headers.get("location")
-                        if loc_opt is .Some(loc) {
-                            if hop >= 2 {
-                                let item = FetchManyItem {
-                                    url: urls[orig_idx].trim(),
-                                    ok: false,
-                                    status: "error",
-                                    error: "too many redirects (max 3)",
+                    .Ok(resp) => {
+                        if is_redirect_status(resp.status) {
+                            let loc_opt = resp.headers.get("location")
+                            if loc_opt is .Some(loc) {
+                                if hop >= 2 {
+                                    let item = FetchManyItem {
+                                        url: urls[orig_idx].trim(),
+                                        ok: false,
+                                        status: "error",
+                                        lane: "fast",
+                                        error: "too many redirects (max 3)",
+                                    }
+                                    let _ = try Vec.replace(mut results, orig_idx, move item)
+                                    continue
                                 }
-                                let _ = try Vec.replace(mut results, orig_idx, move item)
-                                continue
-                            }
-                            let next_u = resolve_relative_url(cur_u, loc)
-                            let (cur_scheme, _) = parse_url_host(cur_u)
-                            let (next_scheme, _) = parse_url_host(next_u)
-                            if cur_scheme == "https" && next_scheme == "http" {
-                                let item = FetchManyItem {
-                                    url: urls[orig_idx].trim(),
-                                    ok: false,
-                                    status: "denied",
-                                    error: "redirect blocked by policy: HTTPS to HTTP downgrade ($next_u)",
-                                }
-                                let _ = try Vec.replace(mut results, orig_idx, move item)
-                                continue
-                            }
-                            match check_url_policy(next_u, policy) {
-                                .Deny { reason } => {
+                                let next_u = resolve_relative_url(cur_u, loc)
+                                let (cur_scheme, _) = parse_url_host(cur_u)
+                                let (next_scheme, _) = parse_url_host(next_u)
+                                if cur_scheme == "https" && next_scheme == "http" {
                                     let item = FetchManyItem {
                                         url: urls[orig_idx].trim(),
                                         ok: false,
                                         status: "denied",
-                                        error: "redirect blocked by policy: $reason",
+                                        lane: "fast",
+                                        error: "redirect blocked by policy: HTTPS to HTTP downgrade ($next_u)",
                                     }
                                     let _ = try Vec.replace(mut results, orig_idx, move item)
                                     continue
                                 }
-                                .RequireApproval { reason, .. } => {
-                                    let item = FetchManyItem {
-                                        url: urls[orig_idx].trim(),
-                                        ok: false,
-                                        status: "needs_approval",
-                                        error: "redirect blocked by policy: $reason",
+                                match check_url_policy(next_u, policy) {
+                                    .Deny { reason } => {
+                                        let item = FetchManyItem {
+                                            url: urls[orig_idx].trim(),
+                                            ok: false,
+                                            status: "denied",
+                                            lane: "fast",
+                                            error: "redirect blocked by policy: $reason",
+                                        }
+                                        let _ = try Vec.replace(mut results, orig_idx, move item)
+                                        continue
                                     }
-                                    let _ = try Vec.replace(mut results, orig_idx, move item)
-                                    continue
-                                }
-                                .Allow => {
-                                    next_indices.push(orig_idx)
-                                    next_urls.push(next_u)
-                                    continue
+                                    .RequireApproval { reason, .. } => {
+                                        let item = FetchManyItem {
+                                            url: urls[orig_idx].trim(),
+                                            ok: false,
+                                            status: "needs_approval",
+                                            lane: "fast",
+                                            error: "redirect blocked by policy: $reason",
+                                        }
+                                        let _ = try Vec.replace(mut results, orig_idx, move item)
+                                        continue
+                                    }
+                                    .Allow => {
+                                        next_indices.push(orig_idx)
+                                        next_urls.push(next_u)
+                                        continue
+                                    }
                                 }
                             }
                         }
-                    }
-                    let final_url = if resp.url.is_empty() { cur_u } else { resp.url.clone() }
-                    let body_str = std.sys.decode_utf8_lossy(resp.body)
-                    let ct = ascii_lower(resp.headers.get("content-type") ?? "")
-                    let is_html = ct.is_empty() || ct.contains("html") || ct.contains("xml") || body_str.trim().starts_with("<")
-                    let snap = if is_html {
-                        extract_snapshot(final_url.clone(), body_str, "fast", now_ms)
-                    } else {
-                        PageSnapshot {
-                            url: final_url.clone(),
-                            title: "(non-html response)",
-                            lane: "fast",
-                            text_excerpt: body_str,
-                            elements: [],
-                            webmcp_tools: [],
-                            warnings: [],
-                            needs_js_hint: false,
-                            captured_at_ms: now_ms,
+                        let final_url = if resp.url.is_empty() { cur_u } else { resp.url.clone() }
+                        let body_str = std.sys.decode_utf8_lossy(resp.body)
+                        let ct = ascii_lower(resp.headers.get("content-type") ?? "")
+                        let is_html = ct.is_empty() || ct.contains("html") || ct.contains("xml") || body_str.trim().starts_with("<")
+                        let snap = if is_html {
+                            extract_snapshot(final_url.clone(), body_str, "fast", now_ms)
+                        } else {
+                            PageSnapshot {
+                                url: final_url.clone(),
+                                title: "(non-html response)",
+                                lane: "fast",
+                                text_excerpt: body_str,
+                                elements: [],
+                                webmcp_tools: [],
+                                warnings: [],
+                                needs_js_hint: false,
+                                captured_at_ms: now_ms,
+                            }
                         }
+                        if resp.status >= 400 {
+                            snap.warnings.push("HTTP status ${resp.status}")
+                        }
+                        sanitize_and_scan(mut snap)
+                        let ex = extract_query_excerpt(snap.text_excerpt, query, per_url_cap)
+                        let item = FetchManyItem {
+                            url: urls[orig_idx].trim(),
+                            final_url: final_url,
+                            ok: true,
+                            status: "ok",
+                            lane: "fast",
+                            title: snap.title,
+                            error: "",
+                            warnings: snap.warnings,
+                            excerpt: ex,
+                            needs_js_hint: snap.needs_js_hint,
+                        }
+                        let _ = try Vec.replace(mut results, orig_idx, move item)
                     }
-                    if resp.status >= 400 {
-                        snap.warnings.push("HTTP status ${resp.status}")
-                    }
-                    sanitize_and_scan(mut snap)
-                    let ex = extract_query_excerpt(snap.text_excerpt, query, per_url_cap)
-                    let item = FetchManyItem {
-                        url: urls[orig_idx].trim(),
-                        final_url: final_url,
-                        ok: true,
-                        status: "ok",
-                        title: snap.title,
-                        error: "",
-                        warnings: snap.warnings,
-                        excerpt: ex,
-                        needs_js_hint: snap.needs_js_hint,
-                    }
-                    let _ = try Vec.replace(mut results, orig_idx, move item)
                 }
             }
         }
-        }
         pending_indices = move next_indices
         pending_urls = move next_urls
+    }
+
+    // One targeted retry pass for transient failures (timeouts, connection resets) with lower contention.
+    if retry_indices.len() > 0 {
+        let retry_timeout = http.ClientTimeout { connect_ms: 6_000, headers_ms: 8_000, total_ms: 12_000, idle_ms: 5_000 }
+        let retry_in_flight = if in_flight < 16u64 { in_flight } else { 16u64 }
+        let r_pending_idx: Vec<u64> = []
+        let r_pending_urls: Vec<str> = []
+        for ridx in retry_indices {
+            if ridx < results.len() && !results[ridx].ok && results[ridx].status == "error" {
+                r_pending_idx.push(ridx)
+                r_pending_urls.push(urls[ridx].trim())
+            }
+        }
+        for rhop in 0..2 {
+            if r_pending_idx.len() == 0 {
+                break
+            }
+            let r_next_idx: Vec<u64> = []
+            let r_next_urls: Vec<str> = []
+            let r_start: u64 = 0
+            while r_start < r_pending_idx.len() {
+                let r_raw_end = r_start + retry_in_flight
+                let r_end = if r_raw_end < r_pending_idx.len() { r_raw_end } else { r_pending_idx.len() }
+                let reqs: Vec<http.ClientRequest> = []
+                let act_idx: Vec<u64> = []
+                let act_urls: Vec<str> = []
+                for k in r_start..r_end {
+                    let cu = r_pending_urls[k].clone()
+                    let req_res = try build_fast_get_request(cu.clone(), retry_timeout, 4 * 1024 * 1024)
+                    if req_res is .Ok(req) {
+                        reqs.push(move req)
+                        act_idx.push(r_pending_idx[k])
+                        act_urls.push(cu)
+                    }
+                }
+                r_start = r_end
+                if reqs.len() == 0 {
+                    continue
+                }
+                let batch_res = http.Client.execute_all(reqs.view_of(), retry_in_flight)
+                let rem = act_idx.len()
+                while rem > 0 {
+                    rem -= 1
+                    let orig_idx = act_idx[rem]
+                    let cur_u = act_urls[rem].clone()
+                    let res_opt: Option<Result<http.ClientResponse, http.ClientError>> = try batch_res.pop()
+                    let .Some(one_res) = res_opt else { continue }
+                    match move one_res {
+                        .Err(_) => ()
+                        .Ok(resp) => {
+                            if is_redirect_status(resp.status) {
+                                let loc_opt = resp.headers.get("location")
+                                if loc_opt is .Some(loc) {
+                                    if rhop >= 1 {
+                                        continue
+                                    }
+                                    let next_u = resolve_relative_url(cur_u, loc)
+                                    let (cur_scheme, _) = parse_url_host(cur_u)
+                                    let (next_scheme, _) = parse_url_host(next_u)
+                                    if cur_scheme == "https" && next_scheme == "http" {
+                                        let item = FetchManyItem {
+                                            url: urls[orig_idx].trim(),
+                                            ok: false,
+                                            status: "denied",
+                                            lane: "fast",
+                                            error: "redirect blocked by policy: HTTPS to HTTP downgrade ($next_u)",
+                                        }
+                                        let _ = try Vec.replace(mut results, orig_idx, move item)
+                                        continue
+                                    }
+                                    match check_url_policy(next_u, policy) {
+                                        .Deny { reason } => {
+                                            let item = FetchManyItem {
+                                                url: urls[orig_idx].trim(),
+                                                ok: false,
+                                                status: "denied",
+                                                lane: "fast",
+                                                error: "redirect blocked by policy: $reason",
+                                            }
+                                            let _ = try Vec.replace(mut results, orig_idx, move item)
+                                            continue
+                                        }
+                                        .RequireApproval { reason, .. } => {
+                                            let item = FetchManyItem {
+                                                url: urls[orig_idx].trim(),
+                                                ok: false,
+                                                status: "needs_approval",
+                                                lane: "fast",
+                                                error: "redirect blocked by policy: $reason",
+                                            }
+                                            let _ = try Vec.replace(mut results, orig_idx, move item)
+                                            continue
+                                        }
+                                        .Allow => {
+                                            r_next_idx.push(orig_idx)
+                                            r_next_urls.push(next_u)
+                                            continue
+                                        }
+                                    }
+                                }
+                            }
+                            let final_url = if resp.url.is_empty() { cur_u } else { resp.url.clone() }
+                            let body_str = std.sys.decode_utf8_lossy(resp.body)
+                            let ct = ascii_lower(resp.headers.get("content-type") ?? "")
+                            let is_html = ct.is_empty() || ct.contains("html") || ct.contains("xml") || body_str.trim().starts_with("<")
+                            let snap = if is_html {
+                                extract_snapshot(final_url.clone(), body_str, "fast", now_ms)
+                            } else {
+                                PageSnapshot {
+                                    url: final_url.clone(),
+                                    title: "(non-html response)",
+                                    lane: "fast",
+                                    text_excerpt: body_str,
+                                    elements: [],
+                                    webmcp_tools: [],
+                                    warnings: [],
+                                    needs_js_hint: false,
+                                    captured_at_ms: now_ms,
+                                }
+                            }
+                            if resp.status >= 400 {
+                                snap.warnings.push("HTTP status ${resp.status}")
+                            }
+                            sanitize_and_scan(mut snap)
+                            let ex = extract_query_excerpt(snap.text_excerpt, query, per_url_cap)
+                            let item = FetchManyItem {
+                                url: urls[orig_idx].trim(),
+                                final_url: final_url,
+                                ok: true,
+                                status: "ok",
+                                lane: "fast",
+                                title: snap.title,
+                                error: "",
+                                warnings: snap.warnings,
+                                excerpt: ex,
+                                needs_js_hint: snap.needs_js_hint,
+                            }
+                            let _ = try Vec.replace(mut results, orig_idx, move item)
+                        }
+                    }
+                }
+            }
+            r_pending_idx = move r_next_idx
+            r_pending_urls = move r_next_urls
+        }
     }
     results
 }
 
 pub fn render_fetch_many_result(items: [FetchManyItem], query: str, total_ms: i64) -> str {
     let ok_count: u64 = 0
+    let chrome_count: u64 = 0
     for it in items {
         if it.ok {
             ok_count += 1
+            if it.lane == "chrome" {
+                chrome_count += 1
+            }
         }
     }
     let q_trim = query.trim()
     let q_part = if q_trim.is_empty() { "" } else { " | query=\"$q_trim\"" }
+    let c_part = if chrome_count > 0 { " | chrome_rescued=$chrome_count" } else { "" }
     let lines: Vec<str> = []
-    lines.push("FETCHED $ok_count/${items.len()} URLs in ${total_ms}ms$q_part")
+    lines.push("FETCHED $ok_count/${items.len()} URLs in ${total_ms}ms$c_part$q_part")
     for i in 0..items.len() {
         let it = items[i]
         let n = i + 1
@@ -465,7 +642,8 @@ pub fn render_fetch_many_result(items: [FetchManyItem], query: str, total_ms: i6
         } else {
             let title_disp = if it.title.is_empty() { "(untitled)" } else { it.title.clone() }
             let js_tag = if it.needs_js_hint { " [js-heavy]" } else { "" }
-            lines.push("[$n/${items.len()}] $title_disp (${it.final_url})$js_tag")
+            let lane_tag = if it.lane == "chrome" { " [chrome]" } else { "" }
+            lines.push("[$n/${items.len()}] $title_disp (${it.final_url})$lane_tag$js_tag")
             for w in it.warnings {
                 lines.push("  WARN: $w")
             }

@@ -41,8 +41,8 @@ By default, `vein mcp` exposes **9 core tools** to keep prompt overhead small. P
 ## Recommended Tool Loop
 
 ### Reading articles, docs, and search results
-1. `vein_open(url, mode="read")` — extracts clean main content (skipping nav boilerplate) with zero element-list clutter.
-2. `vein_read(offset=6000, max_chars=6000)` — paginates through longer pages.
+1. `vein_open(url, mode="read")` or `vein_open(url, mode="markdown")` — extracts clean main content or Markdown (headings, lists, links, code) plus meta/OG/canonical/JSON-LD summaries, with zero element-list clutter.
+2. `vein_read(offset=6000, max_chars=6000, format="markdown")` — paginates through longer pages.
 3. `vein_find(query="...")` — searches all elements (up to 250), discovered APIs, and main text locally in 0 ms.
 
 ### Interactive forms and multi-step flows
@@ -62,7 +62,7 @@ By default, `vein mcp` exposes **9 core tools** to keep prompt overhead small. P
    When a batch navigates to a new URL, `vein_do` returns the new page's compact view in the same response.
 
 ### Multi-URL research & saved skills
-- `vein_fetch_many(urls=[...], query="...", max_in_flight=50)` — fetches, sanitizes, and filters up to 200 URLs in parallel via native HTTP Reactor (`0 MB` Chrome).
+- `vein_fetch_many(urls=[...], query="...", max_in_flight=50, fallback_chrome=false)` — fetches, sanitizes, and filters up to 200 URLs in parallel via native HTTP Reactor with transient auto-retry (`0 MB` Chrome; set `fallback_chrome=true` to rescue JS shells and TLS errors via Chrome).
 - `vein_skill(mode="list|save|run|delete", name="...", vars=[...])` — built-in SQLite workflow memory. `vein_open` automatically hints saved skills matching the current domain, and `run` replays them with 0 LLM calls.
 
 ### Visual grounding, APIs, and replay
@@ -81,10 +81,10 @@ By default, `vein mcp` exposes **9 core tools** to keep prompt overhead small. P
 ## CLI Quick Reference
 
 ```sh
-vein open <url> [--lane auto|fast|chrome] [--block-media] [--text]
-vein fetch-many <url1> <url2> [--query Q] [--concurrency 50]
+vein open <url> [--lane auto|fast|chrome] [--block-media] [--markdown] [--text]
+vein fetch-many <url1> <url2> [--query Q] [--concurrency 50] [--fallback-chrome]
 vein do '[{"action":"type","target":"@e1","value":"hi"},{"action":"click","target":"text:Search"}]'
-vein read [--offset N] [--max-chars N]
+vein read [--markdown] [--offset N] [--max-chars N]
 vein find <query> [--role button]
 vein screenshot [out.png] [--marks]
 vein skill save my-flow --param query=shoes

@@ -446,7 +446,19 @@ pub fn sanitize_and_scan(mut snap: PageSnapshot) {
         "begin system",
         "developer message:",
     ]
+    if !snap.description.is_empty() {
+        snap.description = strip_zero_width(snap.description)
+    }
+    if !snap.markdown.is_empty() {
+        snap.markdown = strip_zero_width(snap.markdown)
+    }
+    for si in 0..snap.structured_data.len() {
+        let cleaned_sd = strip_zero_width(snap.structured_data[si])
+        let _ = try Vec.replace(mut snap.structured_data, si, cleaned_sd)
+    }
     let low_text = ascii_lower(strip_zero_width(snap.text_excerpt))
+    let low_desc = ascii_lower(snap.description)
+    let low_md = ascii_lower(snap.markdown)
     for phrase in inj_phrases {
         if low_text.contains(phrase) {
             let msg = "prompt-injection pattern detected in page text: '$phrase'"
@@ -456,6 +468,38 @@ pub fn sanitize_and_scan(mut snap: PageSnapshot) {
             }
             if !exists {
                 snap.warnings.push(msg)
+            }
+        }
+        if !low_desc.is_empty() && low_desc.contains(phrase) {
+            let msg = "prompt-injection pattern detected in metadata description: '$phrase'"
+            let exists = false
+            for w in snap.warnings {
+                if w == msg { exists = true }
+            }
+            if !exists {
+                snap.warnings.push(msg)
+            }
+        }
+        if !low_md.is_empty() && low_md.contains(phrase) {
+            let msg = "prompt-injection pattern detected in markdown content: '$phrase'"
+            let exists = false
+            for w in snap.warnings {
+                if w == msg { exists = true }
+            }
+            if !exists {
+                snap.warnings.push(msg)
+            }
+        }
+        for sd in snap.structured_data {
+            if ascii_lower(sd).contains(phrase) {
+                let msg = "prompt-injection pattern detected in structured data: '$phrase'"
+                let exists = false
+                for w in snap.warnings {
+                    if w == msg { exists = true }
+                }
+                if !exists {
+                    snap.warnings.push(msg)
+                }
             }
         }
     }

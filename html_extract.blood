@@ -486,21 +486,283 @@ priv fn push_warning_unique(mut warnings: Vec<str>, move msg: str) {
     warnings.push(move msg)
 }
 
+priv fn json_extract_scalar_after(s: str, key: str, from_pos: u64) -> Option<str> {
+    let n = s.len()
+    let pat = "\"$key\""
+    let pos = s.find_from(pat, from_pos) ?? n
+    if pos >= n {
+        return .None
+    }
+    let i = pos + pat.len()
+    while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '\r' || s.byte(i) == '\n') {
+        i += 1
+    }
+    if i >= n || s.byte(i) != ':' {
+        return .None
+    }
+    i += 1
+    while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '\r' || s.byte(i) == '\n') {
+        i += 1
+    }
+    if i >= n {
+        return .None
+    }
+    if s.byte(i) == '"' {
+        i += 1
+        let start = i
+        let out = std.bytes.Bytes.new()
+        while i < n {
+            let b = s.byte(i)
+            if b == '\\' && i + 1 < n {
+                let nb = s.byte(i + 1)
+                if nb == 'n' || nb == 'r' || nb == 't' {
+                    out.push_byte(' ')
+                } else {
+                    out.push_byte(nb)
+                }
+                i += 2
+                continue
+            }
+            if b == '"' {
+                break
+            }
+            out.push_byte(b)
+            i += 1
+        }
+        let _ = start
+        let val = collapse_ws(decode_html_entities(out.to_str() ?? ""))
+        if val.is_empty() {
+            return .None
+        }
+        return .Some(val)
+    }
+    if s.byte(i) == '{' || s.byte(i) == '[' {
+        return .None
+    }
+    // Numeric or boolean token
+    let start = i
+    while i < n {
+        let b = s.byte(i)
+        if b == ',' || b == '}' || b == ']' || b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            break
+        }
+        i += 1
+    }
+    if i > start {
+        let v: view str = s[start..i]
+        let tok = v.to_owned().trim()
+        if !tok.is_empty() && tok != "null" {
+            return .Some(tok)
+        }
+    }
+    .None
+}
+
+priv fn extract_jsonld_summaries(raw: str, mut out: Vec<str>) {
+    if out.len() >= 4 {
+        return
+    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    let ty = json_extract_scalar_after(trimmed, "@type", 0) ?? ""
+    let name = json_extract_scalar_after(trimmed, "name", 0) ?? (json_extract_scalar_after(trimmed, "headline", 0) ?? "")
+    let price = json_extract_scalar_after(trimmed, "price", 0) ?? ""
+    let curr = json_extract_scalar_after(trimmed, "priceCurrency", 0) ?? ""
+    let date_pub = json_extract_scalar_after(trimmed, "datePublished", 0) ?? ""
+    let rating = json_extract_scalar_after(trimmed, "ratingValue", 0) ?? ""
+    let author = json_extract_scalar_after(trimmed, "author", 0) ?? ""
+    if author.is_empty() {
+        let a_pos = trimmed.find("\"author\"") ?? trimmed.len()
+        if a_pos < trimmed.len() {
+            author = json_extract_scalar_after(trimmed, "name", a_pos) ?? ""
+        }
+    }
+    if ty.is_empty() && name.is_empty() && price.is_empty() {
+        return
+    }
+    let parts: Vec<str> = []
+    if !ty.is_empty() && !name.is_empty() {
+        parts.push("$ty: ${truncate_utf8(name, 100)}")
+    } else if !ty.is_empty() {
+        parts.push(ty)
+    } else if !name.is_empty() {
+        parts.push(truncate_utf8(name, 100))
+    }
+    if !price.is_empty() {
+        let p_disp = if curr.is_empty() { price } else { "$curr $price" }
+        parts.push("price=$p_disp")
+    }
+    if !author.is_empty() && author != name {
+        parts.push("author=${truncate_utf8(author, 48)}")
+    }
+    if !date_pub.is_empty() {
+        parts.push("date=${truncate_utf8(date_pub, 24)}")
+    }
+    if !rating.is_empty() {
+        parts.push("rating=$rating")
+    }
+    let summary = truncate_utf8(collapse_ws(std.text.join(parts, " | ")), 220)
+    if !summary.is_empty() {
+        push_warning_unique(mut out, summary)
+    }
+}
+
+priv fn md_append_str(mut buf: std.bytes.Bytes, s: str) {
+    if buf.len() >= 18000 {
+        return
+    }
+    buf.push_str(s)
+}
+
+priv fn md_append_newline_if_needed(mut buf: std.bytes.Bytes, count: u64) {
+    let n = buf.len()
+    if n == 0 || n >= 18000 {
+        return
+    }
+    let trailing: u64 = 0
+    let k = n
+    while k > 0 && k + 4 > n {
+        k -= 1
+        if buf.byte(k) == '\n' {
+            trailing += 1
+        } else {
+            break
+        }
+    }
+    while trailing < count {
+        buf.push_byte('\n')
+        trailing += 1
+    }
+}
+
+priv fn normalize_markdown_text(raw: str) -> str {
+    let decoded = decode_html_entities(raw)
+    let lines = decoded.split("\n")
+    let out: Vec<str> = []
+    let blank_run: u64 = 0
+    let in_fence = false
+    for line in lines {
+        let tr = line.trim()
+        if tr.starts_with("```") {
+            in_fence = !in_fence
+            out.push(tr)
+            blank_run = 0
+            continue
+        }
+        if in_fence {
+            out.push(line.clone())
+            blank_run = 0
+            continue
+        }
+        let col = collapse_ws(tr)
+        if col.is_empty() {
+            if out.len() > 0 && blank_run == 0 {
+                out.push("")
+                blank_run = 1
+            }
+        } else {
+            out.push(col)
+            blank_run = 0
+        }
+    }
+    while out.len() > 0 && out[out.len() - 1].is_empty() {
+        let _ = try out.pop()
+    }
+    truncate_utf8(std.text.join(out, "\n"), 16000)
+}
+
+priv fn md_emit_open_tag(mut buf: std.bytes.Bytes, tag_name: str, attrs: [HtmlAttr], mut link_stack: Vec<str>) {
+    if tag_name == "h1" {
+        md_append_newline_if_needed(mut buf, 2)
+        md_append_str(mut buf, "# ")
+    } else if tag_name == "h2" {
+        md_append_newline_if_needed(mut buf, 2)
+        md_append_str(mut buf, "## ")
+    } else if tag_name == "h3" {
+        md_append_newline_if_needed(mut buf, 2)
+        md_append_str(mut buf, "### ")
+    } else if tag_name == "h4" {
+        md_append_newline_if_needed(mut buf, 2)
+        md_append_str(mut buf, "#### ")
+    } else if tag_name == "p" || tag_name == "blockquote" {
+        md_append_newline_if_needed(mut buf, 2)
+        if tag_name == "blockquote" {
+            md_append_str(mut buf, "> ")
+        }
+    } else if tag_name == "li" {
+        md_append_newline_if_needed(mut buf, 1)
+        md_append_str(mut buf, "- ")
+    } else if tag_name == "br" {
+        md_append_newline_if_needed(mut buf, 1)
+    } else if tag_name == "hr" {
+        md_append_newline_if_needed(mut buf, 2)
+        md_append_str(mut buf, "---\n\n")
+    } else if tag_name == "pre" {
+        md_append_newline_if_needed(mut buf, 2)
+        md_append_str(mut buf, "```\n")
+    } else if tag_name == "code" {
+        md_append_str(mut buf, "`")
+    } else if tag_name == "a" {
+        let href = attr_get(attrs, "href").trim()
+        let low_h = ascii_lower(href)
+        if !href.is_empty() && !low_h.starts_with("javascript:") && !href.starts_with("#") {
+            md_append_str(mut buf, "[")
+            link_stack.push(href)
+        } else {
+            link_stack.push("")
+        }
+    }
+}
+
+priv fn md_emit_close_tag(mut buf: std.bytes.Bytes, tag_name: str, mut link_stack: Vec<str>) {
+    if tag_name == "h1" || tag_name == "h2" || tag_name == "h3" || tag_name == "h4" || tag_name == "p" || tag_name == "blockquote" || tag_name == "div" || tag_name == "section" {
+        md_append_newline_if_needed(mut buf, 2)
+    } else if tag_name == "li" {
+        md_append_newline_if_needed(mut buf, 1)
+    } else if tag_name == "pre" {
+        md_append_newline_if_needed(mut buf, 1)
+        md_append_str(mut buf, "```\n\n")
+    } else if tag_name == "code" {
+        md_append_str(mut buf, "`")
+    } else if tag_name == "a" {
+        let href_opt: Option<str> = try link_stack.pop()
+        if href_opt is .Some(href) {
+            if !href.is_empty() {
+                md_append_str(mut buf, "]($href)")
+            }
+        }
+    }
+}
+
 pub fn extract_snapshot(url: str, html: str, lane: str, now_ms: i64) -> PageSnapshot {
     let n = html.len()
     let i: u64 = 0
     let title_buf = std.bytes.Bytes.new()
     let visible_buf = std.bytes.Bytes.new()
     let main_buf = std.bytes.Bytes.new()
+    let md_buf = std.bytes.Bytes.new()
+    let main_md_buf = std.bytes.Bytes.new()
     let hidden_buf = std.bytes.Bytes.new()
     let noscript_buf = std.bytes.Bytes.new()
     let raw_block_buf = std.bytes.Bytes.new()
 
+    let meta_desc = ""
+    let og_desc = ""
+    let og_title = ""
+    let canonical_url = ""
+    let structured_data: Vec<str> = []
+    let md_link_stack: Vec<str> = []
+    let main_md_link_stack: Vec<str> = []
+
     let in_title = false
     let in_script = false
     let in_webmcp_script = false
+    let in_jsonld_script = false
     let in_style = false
     let in_noscript = false
+    let in_pre = false
     let hidden_depth: u64 = 0
     let hidden_stack: Vec<str> = []
     let main_depth: u64 = 0
@@ -540,7 +802,7 @@ pub fn extract_snapshot(url: str, html: str, lane: str, now_ms: i64) -> PageSnap
             let .Some(tag) = parsed_opt else { continue }
 
             if in_script && !(tag.closing && tag.name == "script") {
-                if in_webmcp_script {
+                if in_webmcp_script || in_jsonld_script {
                     raw_block_buf.push_str("<")
                     raw_block_buf.push_str(inner.to_owned())
                     raw_block_buf.push_str(">")
@@ -559,13 +821,20 @@ pub fn extract_snapshot(url: str, html: str, lane: str, now_ms: i64) -> PageSnap
                         let script_txt = raw_block_buf.to_str() ?? ""
                         parse_webmcp_script_block(script_txt, mut webmcp_tools)
                         raw_block_buf.clear()
+                    } else if in_jsonld_script {
+                        let script_txt = raw_block_buf.to_str() ?? ""
+                        extract_jsonld_summaries(script_txt, mut structured_data)
+                        raw_block_buf.clear()
                     }
                     in_script = false
                     in_webmcp_script = false
+                    in_jsonld_script = false
                 } else if tag.name == "style" {
                     in_style = false
                 } else if tag.name == "noscript" {
                     in_noscript = false
+                } else if tag.name == "pre" {
+                    in_pre = false
                 } else if tag.name == "form" {
                     if active_webmcp_form_idx is .Some(tidx) {
                         let props_csv = std.text.join(active_webmcp_props.clone(), ",")
@@ -590,6 +859,14 @@ pub fn extract_snapshot(url: str, html: str, lane: str, now_ms: i64) -> PageSnap
                     }
                 }
 
+                if hidden_depth == 0 {
+                    if nav_depth == 0 {
+                        md_emit_close_tag(mut md_buf, tag.name, mut md_link_stack)
+                    }
+                    if main_depth > 0 && nav_depth == 0 {
+                        md_emit_close_tag(mut main_md_buf, tag.name, mut main_md_link_stack)
+                    }
+                }
                 if hidden_depth > 0 && hidden_stack.len() > 0 {
                     let top_idx = hidden_stack.len() - 1
                     if hidden_stack[top_idx] == tag.name {
@@ -653,15 +930,35 @@ pub fn extract_snapshot(url: str, html: str, lane: str, now_ms: i64) -> PageSnap
                 let tag_hidden = is_tag_hidden(tag.name, tag.attrs.view_of())
                 if tag.name == "title" {
                     in_title = true
+                } else if tag.name == "meta" {
+                    let mname = ascii_lower(attr_get(tag.attrs.view_of(), "name"))
+                    let mprop = ascii_lower(attr_get(tag.attrs.view_of(), "property"))
+                    let mcontent = attr_get(tag.attrs.view_of(), "content")
+                    if !mcontent.is_empty() {
+                        if mname == "description" && meta_desc.is_empty() {
+                            meta_desc = collapse_ws(decode_html_entities(mcontent))
+                        } else if mprop == "og:description" && og_desc.is_empty() {
+                            og_desc = collapse_ws(decode_html_entities(mcontent))
+                        } else if mprop == "og:title" && og_title.is_empty() {
+                            og_title = collapse_ws(decode_html_entities(mcontent))
+                        }
+                    }
+                } else if tag.name == "link" {
+                    let rel = ascii_lower(attr_get(tag.attrs.view_of(), "rel"))
+                    if rel == "canonical" && canonical_url.is_empty() {
+                        canonical_url = attr_get(tag.attrs.view_of(), "href").trim()
+                    }
                 } else if tag.name == "script" {
                     saw_script = true
                     in_script = true
                     let ty = ascii_lower(attr_get(tag.attrs.view_of(), "type"))
                     in_webmcp_script = ty == "application/webmcp+json"
+                    in_jsonld_script = ty == "application/ld+json" || ty.contains("ld+json")
                     raw_block_buf.clear()
                     if tag.self_closing {
                         in_script = false
                         in_webmcp_script = false
+                        in_jsonld_script = false
                     }
                 } else if tag.name == "style" {
                     in_style = true
@@ -674,6 +971,9 @@ pub fn extract_snapshot(url: str, html: str, lane: str, now_ms: i64) -> PageSnap
                         in_noscript = false
                     }
                 } else {
+                    if tag.name == "pre" && !tag.self_closing {
+                        in_pre = true
+                    }
                     if tag.name == "div" || tag.name == "main" {
                         let id_low = ascii_lower(attr_get(tag.attrs.view_of(), "id"))
                         if id_low == "root" || id_low == "app" || id_low == "__next" {
@@ -733,6 +1033,12 @@ pub fn extract_snapshot(url: str, html: str, lane: str, now_ms: i64) -> PageSnap
                             }
                         }
                         if hidden_depth == 0 {
+                        if nav_depth == 0 {
+                            md_emit_open_tag(mut md_buf, tag.name, tag.attrs.view_of(), mut md_link_stack)
+                        }
+                        if main_depth > 0 && nav_depth == 0 {
+                            md_emit_open_tag(mut main_md_buf, tag.name, tag.attrs.view_of(), mut main_md_link_stack)
+                        }
                         let role = infer_role(tag.name, tag.attrs.view_of())
                         if !role.is_empty() {
                             let cur_count = (tag_counts.lookup(tag.name) ?? 0) + 1
@@ -808,7 +1114,7 @@ pub fn extract_snapshot(url: str, html: str, lane: str, now_ms: i64) -> PageSnap
             let chunk_view: view str = html[i..next_lt]
             let chunk = chunk_view.to_owned()
             if in_script {
-                if in_webmcp_script {
+                if in_webmcp_script || in_jsonld_script {
                     raw_block_buf.push_str(chunk)
                 }
             } else if in_style {
@@ -824,6 +1130,20 @@ pub fn extract_snapshot(url: str, html: str, lane: str, now_ms: i64) -> PageSnap
                 visible_buf.push_str(chunk)
                 if main_depth > 0 && nav_depth == 0 {
                     main_buf.push_str(chunk)
+                }
+                if nav_depth == 0 {
+                    if in_pre {
+                        md_append_str(mut md_buf, chunk)
+                    } else {
+                        md_append_str(mut md_buf, chunk.replace("\n", " "))
+                    }
+                }
+                if main_depth > 0 && nav_depth == 0 {
+                    if in_pre {
+                        md_append_str(mut main_md_buf, chunk)
+                    } else {
+                        md_append_str(mut main_md_buf, chunk.replace("\n", " "))
+                    }
                 }
                 if open_stack.len() > 0 {
                     let top = open_stack.len() - 1
@@ -860,11 +1180,17 @@ pub fn extract_snapshot(url: str, html: str, lane: str, now_ms: i64) -> PageSnap
         }
     }
 
-    let title = collapse_ws(decode_html_entities(title_buf.to_str() ?? ""))
+    let raw_title = collapse_ws(decode_html_entities(title_buf.to_str() ?? ""))
+    let title = if !raw_title.is_empty() { raw_title } else { truncate_utf8(og_title, 180) }
+    let description = truncate_utf8(if !meta_desc.is_empty() { meta_desc } else { og_desc }, 400)
     let text_full = collapse_ws(decode_html_entities(visible_buf.to_str() ?? ""))
     let main_full = collapse_ws(decode_html_entities(main_buf.to_str() ?? ""))
     let chosen_text = if main_full.len() >= 200 { main_full } else { text_full.clone() }
     let text_excerpt = truncate_utf8(chosen_text, 12000)
+
+    let main_md = normalize_markdown_text(main_md_buf.to_str() ?? "")
+    let full_md = normalize_markdown_text(md_buf.to_str() ?? "")
+    let markdown = if main_md.len() >= 120 { main_md } else { full_md }
 
     let hidden_text = collapse_ws(decode_html_entities(hidden_buf.to_str() ?? ""))
     if has_suspicious_phrase(hidden_text) {
@@ -884,6 +1210,10 @@ pub fn extract_snapshot(url: str, html: str, lane: str, now_ms: i64) -> PageSnap
         title: title,
         lane: lane.clone(),
         text_excerpt: text_excerpt,
+        description: description,
+        canonical_url: canonical_url,
+        structured_data: move structured_data,
+        markdown: markdown,
         elements: move elements,
         webmcp_tools: move webmcp_tools,
         discovered_apis: [],
@@ -932,6 +1262,18 @@ priv fn append_snapshot_header(snap: PageSnapshot, mut lines: Vec<str>, include_
     let title_disp = if snap.title.is_empty() { "(untitled)" } else { snap.title.clone() }
     lines.push("PAGE: $title_disp")
     lines.push("URL:  ${snap.url} [lane: ${snap.lane}]")
+    if !snap.canonical_url.is_empty() && snap.canonical_url != snap.url {
+        lines.push("CANONICAL: ${snap.canonical_url}")
+    }
+    if !snap.description.is_empty() {
+        lines.push("DESC: ${truncate_utf8(snap.description, 220)}")
+    }
+    if snap.structured_data.len() > 0 {
+        lines.push("STRUCTURED (${snap.structured_data.len()}):")
+        for sd in snap.structured_data {
+            lines.push("  - $sd")
+        }
+    }
     if snap.needs_js_hint {
         lines.push("HINT: Page looks JavaScript-heavy; use --lane chrome for full rendering.")
     }
@@ -1082,6 +1424,38 @@ pub fn render_snapshot_read(snap: PageSnapshot, offset: u64, max_chars: u64) -> 
     let end = snap.text_excerpt.floor_char_boundary(raw_end)
     let slice_v: view str = snap.text_excerpt[start..end]
     lines.push("TEXT ($start..$end of $total bytes):")
+    lines.push(fence_untrusted_text(slice_v.to_owned()))
+    if end < total {
+        lines.push("MORE: call vein_read with offset=$end")
+    }
+    std.text.join(lines, "\n")
+}
+
+pub fn render_snapshot_markdown(snap: PageSnapshot, offset: u64, max_chars: u64) -> str {
+    let lines: Vec<str> = []
+    append_snapshot_header(snap, mut lines, false)
+    let limit = if max_chars == 0 {
+        6000u64
+    } else if max_chars > 12000 {
+        12000u64
+    } else {
+        max_chars
+    }
+    let body = if !snap.markdown.is_empty() { snap.markdown } else { snap.text_excerpt }
+    if body.is_empty() {
+        lines.push("MARKDOWN: (empty)")
+        return std.text.join(lines, "\n")
+    }
+    let total = body.len()
+    if offset >= total {
+        lines.push("MARKDOWN: (end of content; total $total bytes)")
+        return std.text.join(lines, "\n")
+    }
+    let start = body.floor_char_boundary(offset)
+    let raw_end = if start + limit < total { start + limit } else { total }
+    let end = body.floor_char_boundary(raw_end)
+    let slice_v: view str = body[start..end]
+    lines.push("MARKDOWN ($start..$end of $total bytes):")
     lines.push(fence_untrusted_text(slice_v.to_owned()))
     if end < total {
         lines.push("MORE: call vein_read with offset=$end")

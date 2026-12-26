@@ -337,3 +337,48 @@ test "auto lane does not escalate to chrome when redirect is blocked by policy" 
         assert !res.warnings.contains("auto-escalated")
     }
 }
+
+test "fetch_many_hybrid_warm skips chrome when disabled and never escalates denied urls" {
+    let ha = http.ClientHeaders.new()
+    ha.append("content-type", "text/html")?
+    let cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Url { url: "https://ok.example.com/" },
+                reply: .Ok { status: 200u16, headers: move ha, body: std.bytes.of_str("<html><head><title>OK</title></head><body>Hello world</body></html>") },
+            },
+        ],
+    }
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Dns.Live,
+        http.DnsLookup,
+        http.Client.Stub(move cfg),
+    } {
+        let urls: Vec<str> = [
+            "https://ok.example.com/",
+            "http://169.254.169.254/latest/meta-data/",
+        ]
+        let opts = OpenCdpOpts { cdp_url: .Some("http://127.0.0.1:1"), auto_start: false, profile: "default", headed: false }
+        let (items, w) = fetch_many_hybrid_warm(urls.view_of(), default_policy(), "", 200, 4, false, opts, .None, 999)
+        close_optional_cdp(move w)
+        assert items.len() == 2
+        assert items[0].ok && items[0].lane == "fast"
+        assert !items[1].ok && items[1].status == "denied"
+
+        // Even with fallback_chrome=true, SSRF-denied URLs must stay denied and never touch Chrome.
+        let denied_only: Vec<str> = ["http://127.0.0.1:8080/admin"]
+        let (items2, w2) = fetch_many_hybrid_warm(denied_only.view_of(), default_policy(), "", 200, 4, true, opts, .None, 1000)
+        close_optional_cdp(move w2)
+        assert items2.len() == 1
+        assert !items2[0].ok && items2[0].status == "denied"
+    }
+}

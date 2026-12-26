@@ -53,7 +53,7 @@ NET_HTTP_WARNINGS = ("404", "410", "500", "502", "504")
 
 
 def load_crux_origins(count: int) -> list[str]:
-    req = urllib.request.Request(CRUX_URL, headers={"User-Agent": "vein-compare/0.5.0"})
+    req = urllib.request.Request(CRUX_URL, headers={"User-Agent": "vein-compare/0.6.0"})
     with urllib.request.urlopen(req, timeout=30) as resp:
         raw_gz = resp.read()
     text = gzip.decompress(raw_gz).decode("utf-8", errors="replace")
@@ -169,7 +169,7 @@ class PeakRssSampler:
 
 
 def run_vein(origins: list[str], vein_bin: str, batch_size: int, concurrency: int, max_chars: int) -> dict:
-    print(f"\n=== [1/2] vein 0.5.0 (batch={batch_size}, concurrency={concurrency}) ===", flush=True)
+    print(f"\n=== [1/2] vein 0.6.0 (batch={batch_size}, concurrency={concurrency}) ===", flush=True)
     counts: Counter[str] = Counter()
     batch_ms: list[float] = []
     crash_samples: list[dict] = []
@@ -451,7 +451,7 @@ def main() -> int:
     Path(args.out).write_text(json.dumps(report, indent=2), encoding="utf-8")
 
     print("\n## Top 1,000 Global Websites — Head-to-Head Comparison")
-    print("| Metric | `vein 0.5.0` (Fast Lane) | Playwright Chromium |")
+    print("| Metric | `vein 0.6.0` (Fast Lane) | Playwright Chromium |")
     print("|---|---:|---:|")
     print(f"| Total sites | {len(origins):,} | {len(origins):,} |")
     print(f"| Wall clock | **{vein_res['wall_s']} s** ({speedup}x faster) | {pw_res['wall_s']} s |")

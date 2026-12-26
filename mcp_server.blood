@@ -26,6 +26,8 @@ priv struct McpReadArgs {
     pub session_id: str = "default"
     pub offset: u64 = 0u64
     pub max_chars: u64 = 6000u64
+    pub format: str = "text"
+    pub markdown: bool = false
 }
 
 @derive(std.Json)
@@ -42,6 +44,7 @@ priv struct McpFetchManyArgs {
     pub query: str = ""
     pub max_chars_per_url: u64 = 1200u64
     pub max_in_flight: u64 = 10u64
+    pub fallback_chrome: bool = false
     pub allow_private_ips: bool = false
 }
 
@@ -241,11 +244,11 @@ pub struct McpServerOpts {
 
 pub fn mcp_core_tools_array_json() -> str {
     let tools: Vec<str> = [
-        "{\"name\":\"vein_open\",\"description\":\"Open a URL (Fast HTTP or auto-escalated Chrome) with safety firewall. Default mode='compact' returns priority controls + clean excerpt; use mode='read' for article text or mode='full' for all refs.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"session_id\":{\"type\":\"string\"},\"lane\":{\"type\":\"string\",\"enum\":[\"auto\",\"fast\",\"chrome\"]},\"mode\":{\"type\":\"string\",\"enum\":[\"compact\",\"read\",\"full\"]},\"allow_private_ips\":{\"type\":\"boolean\"},\"include_text\":{\"type\":\"boolean\"},\"block_media\":{\"type\":\"boolean\"}},\"required\":[\"url\"]}}",
+        "{\"name\":\"vein_open\",\"description\":\"Open a URL (Fast HTTP or auto-escalated Chrome) with safety firewall. Default mode='compact' returns priority controls + clean excerpt; use mode='read' for article text, mode='markdown' for clean Markdown, or mode='full' for all refs.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"session_id\":{\"type\":\"string\"},\"lane\":{\"type\":\"string\",\"enum\":[\"auto\",\"fast\",\"chrome\"]},\"mode\":{\"type\":\"string\",\"enum\":[\"compact\",\"read\",\"markdown\",\"full\"]},\"allow_private_ips\":{\"type\":\"boolean\"},\"include_text\":{\"type\":\"boolean\"},\"block_media\":{\"type\":\"boolean\"}},\"required\":[\"url\"]}}",
         "{\"name\":\"vein_do\",\"description\":\"Execute one or more actions in a single call (steps=[{action,target,value,approved}] or single action/target/value). Targets accept @eN, text:<label>, role:<role>:<name>, or xy:X,Y. Stops cleanly on needs_approval.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"steps\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"click\",\"hover\",\"type\",\"press\",\"select\",\"scroll\",\"wait\",\"back\",\"forward\",\"reload\",\"webmcp\"]},\"target\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"},\"approved\":{\"type\":\"boolean\"},\"timeout_ms\":{\"type\":\"integer\"}},\"required\":[\"action\"]}},\"action\":{\"type\":\"string\"},\"target\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"},\"approved\":{\"type\":\"boolean\"}}}}",
-        "{\"name\":\"vein_read\",\"description\":\"Read clean main-content text of the current page with pagination (no element list).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"},\"max_chars\":{\"type\":\"integer\"}}}}",
+        "{\"name\":\"vein_read\",\"description\":\"Read clean main-content text or Markdown (format='markdown' / markdown=true) of the current page with pagination (no element list).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"},\"max_chars\":{\"type\":\"integer\"},\"format\":{\"type\":\"string\",\"enum\":[\"text\",\"markdown\"]},\"markdown\":{\"type\":\"boolean\"}}}}",
         "{\"name\":\"vein_find\",\"description\":\"Search all elements (even omitted ones), discovered APIs, and main text locally on the current snapshot (0ms).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"}}}}",
-        "{\"name\":\"vein_fetch_many\",\"description\":\"Fetch, sanitize, and filter up to 200 URLs in parallel via native Fast Lane HTTP (0 MB Chrome). Optional query returns only matching snippets.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"urls\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"query\":{\"type\":\"string\"},\"max_chars_per_url\":{\"type\":\"integer\"},\"max_in_flight\":{\"type\":\"integer\"},\"allow_private_ips\":{\"type\":\"boolean\"}},\"required\":[\"urls\"]}}",
+        "{\"name\":\"vein_fetch_many\",\"description\":\"Fetch, sanitize, and filter up to 200 URLs in parallel via native Fast Lane Reactor HTTP (0 MB Chrome). Optional fallback_chrome=true rescues JS shells and transient/TLS errors via Chrome (up to 15 URLs; never bypasses policy denials).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"urls\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"query\":{\"type\":\"string\"},\"max_chars_per_url\":{\"type\":\"integer\"},\"max_in_flight\":{\"type\":\"integer\"},\"fallback_chrome\":{\"type\":\"boolean\"},\"allow_private_ips\":{\"type\":\"boolean\"}},\"required\":[\"urls\"]}}",
         "{\"name\":\"vein_screenshot\",\"description\":\"Capture a PNG screenshot from the active Chrome tab (marks=true draws @eN Set-of-Mark boxes).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"marks\":{\"type\":\"boolean\"}}}}",
         "{\"name\":\"vein_api_call\",\"description\":\"Execute an HTTP API request inside the authenticated Chrome session with policy gating and fenced output.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"method\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"body_json\":{\"type\":\"string\"},\"approved\":{\"type\":\"boolean\"}},\"required\":[\"url\"]}}",
         "{\"name\":\"vein_skill\",\"description\":\"Built-in 0-token workflow memory: mode='list' shows saved skills, 'save' compiles current session into a reusable skill, 'run' replays deterministically with 0 LLM calls, 'delete' removes one.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"list\",\"save\",\"run\",\"delete\"]},\"name\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"},\"domain\":{\"type\":\"string\"},\"params\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"vars\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"allow_private_ips\":{\"type\":\"boolean\"},\"approved\":{\"type\":\"boolean\"},\"block_media\":{\"type\":\"boolean\"}}}}",
@@ -256,11 +259,11 @@ pub fn mcp_core_tools_array_json() -> str {
 
 pub fn mcp_tools_array_json() -> str {
     let tools: Vec<str> = [
-        "{\"name\":\"vein_open\",\"description\":\"Open a URL using the hybrid Fast/Chrome lane (auto-escalates JS apps to Chrome) with safety filtering and compact @eN page map.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"session_id\":{\"type\":\"string\"},\"lane\":{\"type\":\"string\",\"enum\":[\"auto\",\"fast\",\"chrome\"]},\"mode\":{\"type\":\"string\",\"enum\":[\"compact\",\"read\",\"full\"]},\"allow_private_ips\":{\"type\":\"boolean\"},\"include_text\":{\"type\":\"boolean\"},\"block_media\":{\"type\":\"boolean\"}},\"required\":[\"url\"]}}",
+        "{\"name\":\"vein_open\",\"description\":\"Open a URL using the hybrid Fast/Chrome lane (auto-escalates JS apps to Chrome) with safety filtering and compact @eN page map (or mode='read' / 'markdown' / 'full').\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"session_id\":{\"type\":\"string\"},\"lane\":{\"type\":\"string\",\"enum\":[\"auto\",\"fast\",\"chrome\"]},\"mode\":{\"type\":\"string\",\"enum\":[\"compact\",\"read\",\"markdown\",\"full\"]},\"allow_private_ips\":{\"type\":\"boolean\"},\"include_text\":{\"type\":\"boolean\"},\"block_media\":{\"type\":\"boolean\"}},\"required\":[\"url\"]}}",
         "{\"name\":\"vein_do\",\"description\":\"Execute one or more actions in a single call (steps=[{action,target,value,approved}] or single action/target/value). Targets accept @eN, text:<label>, role:<role>:<name>, or xy:X,Y.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"steps\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"click\",\"hover\",\"type\",\"press\",\"select\",\"scroll\",\"wait\",\"back\",\"forward\",\"reload\",\"webmcp\"]},\"target\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"},\"approved\":{\"type\":\"boolean\"},\"timeout_ms\":{\"type\":\"integer\"}},\"required\":[\"action\"]}},\"action\":{\"type\":\"string\"},\"target\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"},\"approved\":{\"type\":\"boolean\"}}}}",
-        "{\"name\":\"vein_read\",\"description\":\"Read clean main-content text of the current page with pagination (no element list).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"},\"max_chars\":{\"type\":\"integer\"}}}}",
+        "{\"name\":\"vein_read\",\"description\":\"Read clean main-content text or Markdown (format='markdown' / markdown=true) of the current page with pagination (no element list).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"},\"max_chars\":{\"type\":\"integer\"},\"format\":{\"type\":\"string\",\"enum\":[\"text\",\"markdown\"]},\"markdown\":{\"type\":\"boolean\"}}}}",
         "{\"name\":\"vein_find\",\"description\":\"Search all elements (even omitted ones), discovered APIs, and main text locally on the current snapshot (0ms).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"}}}}",
-        "{\"name\":\"vein_fetch_many\",\"description\":\"Fetch, sanitize, and filter up to 200 URLs in parallel via native Fast Lane HTTP (0 MB Chrome). Optional query returns only matching snippets.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"urls\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"query\":{\"type\":\"string\"},\"max_chars_per_url\":{\"type\":\"integer\"},\"max_in_flight\":{\"type\":\"integer\"},\"allow_private_ips\":{\"type\":\"boolean\"}},\"required\":[\"urls\"]}}",
+        "{\"name\":\"vein_fetch_many\",\"description\":\"Fetch, sanitize, and filter up to 200 URLs in parallel via native Fast Lane Reactor HTTP (0 MB Chrome). Optional fallback_chrome=true rescues JS shells and transient/TLS errors via Chrome.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"urls\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"query\":{\"type\":\"string\"},\"max_chars_per_url\":{\"type\":\"integer\"},\"max_in_flight\":{\"type\":\"integer\"},\"fallback_chrome\":{\"type\":\"boolean\"},\"allow_private_ips\":{\"type\":\"boolean\"}},\"required\":[\"urls\"]}}",
         "{\"name\":\"vein_skill\",\"description\":\"Built-in 0-token workflow memory: mode='list', 'save', 'run', or 'delete'.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"list\",\"save\",\"run\",\"delete\"]},\"name\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"},\"domain\":{\"type\":\"string\"},\"params\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"vars\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"allow_private_ips\":{\"type\":\"boolean\"},\"approved\":{\"type\":\"boolean\"},\"block_media\":{\"type\":\"boolean\"}}}}",
         "{\"name\":\"vein_map\",\"description\":\"Return the latest compact @eN interactive page map for a session.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"},\"include_text\":{\"type\":\"boolean\"}}}}",
         "{\"name\":\"vein_diff\",\"description\":\"Return the structural diff from the most recent step in a session.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\"}}}}",
@@ -438,6 +441,11 @@ pub fn handle_mcp_tool_warm(
                 if snap_opt is .Some(snap) {
                     res.rendered_map = render_snapshot_read(snap, 0, 6000)
                 }
+            } else if mode == "markdown" || mode == "md" {
+                let snap_opt: Option<PageSnapshot> = match (try latest_snapshot(args.session_id)) { .Ok(o) => o, .Err(_) => .None }
+                if snap_opt is .Some(snap) {
+                    res.rendered_map = render_snapshot_markdown(snap, 0, 6000)
+                }
             } else if mode != "full" {
                 let snap_opt: Option<PageSnapshot> = match (try latest_snapshot(args.session_id)) { .Ok(o) => o, .Err(_) => .None }
                 if snap_opt is .Some(snap) {
@@ -464,10 +472,18 @@ pub fn handle_mcp_tool_warm(
         if args.allow_private_ips {
             pol.block_private_ips = false
         }
+        let cdp_opts = OpenCdpOpts {
+            cdp_url: eff_cdp.clone(),
+            auto_start: opts.auto_start,
+            profile: opts.profile.clone(),
+            headed: opts.headed,
+            engine: opts.engine.clone(),
+            block_media: opts.block_media,
+        }
         let t0 = now_millis()
-        let items = fast_fetch_many_with_policy(args.urls.view_of(), pol, args.query, args.max_chars_per_url, args.max_in_flight, t0)
+        let (items, next_warm) = fetch_many_hybrid_warm(args.urls.view_of(), pol, args.query, args.max_chars_per_url, args.max_in_flight, args.fallback_chrome, cdp_opts, move warm_cdp, t0)
         let elapsed = now_millis() - t0
-        return (mcp_text_result(render_fetch_many_result(items.view_of(), args.query, elapsed), false), move warm_cdp)
+        return (mcp_text_result(render_fetch_many_result(items.view_of(), args.query, elapsed), false), move next_warm)
     }
     if name == "vein_skill" {
         let args = std.json.decode<McpSkillArgs>(args_json) ?? McpSkillArgs {}
@@ -565,6 +581,10 @@ pub fn handle_mcp_tool_warm(
         let snap_opt: Option<PageSnapshot> = match (try latest_snapshot(args.session_id)) { .Ok(o) => o, .Err(_) => .None }
         let .Some(snap) = snap_opt else {
             return (mcp_text_result("no active page in session '${args.session_id}'", true), move warm_cdp)
+        }
+        let fmt = ascii_lower(args.format.trim())
+        if args.markdown || fmt == "markdown" || fmt == "md" {
+            return (mcp_text_result(render_snapshot_markdown(snap, args.offset, args.max_chars), false), move warm_cdp)
         }
         return (mcp_text_result(render_snapshot_read(snap, args.offset, args.max_chars), false), move warm_cdp)
     }
@@ -885,12 +905,12 @@ pub fn handle_mcp_line_warm(
         return (.None, move warm_cdp)
     }
     if method == "initialize" {
-        let res = "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"vein\",\"version\":\"0.5.0\"}}"
+        let res = "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"vein\",\"version\":\"0.6.0\"}}"
         return (.Some(mcp_rpc_ok(id_raw, res)), move warm_cdp)
     }
     if method == "server/discover" {
         let list_json = if opts.all_tools { mcp_tools_array_json() } else { mcp_core_tools_array_json() }
-        let res = "{\"protocolVersion\":\"2026-07-28\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"vein\",\"version\":\"0.5.0\"},\"tools\":$list_json}"
+        let res = "{\"protocolVersion\":\"2026-07-28\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"vein\",\"version\":\"0.6.0\"},\"tools\":$list_json}"
         return (.Some(mcp_rpc_ok(id_raw, res)), move warm_cdp)
     }
     if method == "ping" {

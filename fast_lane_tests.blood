@@ -182,5 +182,17 @@ test "fast fetch many wave chunking preserves order when urls exceed max_in_flig
         assert items[2].ok && items[2].title == "W3"
         assert items[3].ok && items[3].title == "W4"
         assert items[4].ok && items[4].title == "W5"
+        assert items[4].lane == "fast"
     }
+}
+
+test "is_retryable_fetch_error only matches transient network failures" {
+    assert is_retryable_fetch_error("timed out during connect")
+    assert is_retryable_fetch_error("transport: Connection reset by peer")
+    assert is_retryable_fetch_error("broken pipe")
+    assert is_retryable_fetch_error("unexpected EOF")
+    assert is_retryable_fetch_error("request did not complete")
+    assert !is_retryable_fetch_error("tls handshake: Error.Alert { code: 70 }")
+    assert !is_retryable_fetch_error("dns missing.invalid: no address found")
+    assert !is_retryable_fetch_error("blocked by policy: private IP")
 }

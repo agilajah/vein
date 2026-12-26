@@ -108,6 +108,10 @@ pub struct PageSnapshot {
     pub title: str = ""
     pub lane: str = "fast"
     pub text_excerpt: str = ""
+    pub description: str = ""
+    pub canonical_url: str = ""
+    pub structured_data: Vec<str> = []
+    pub markdown: str = ""
     pub elements: Vec<ElementRef> = []
     pub webmcp_tools: Vec<WebMcpTool> = []
     pub discovered_apis: Vec<ApiEndpoint> = []
