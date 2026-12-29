@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/agilajah/vein.svg)](https://bloodpkg.org/pkg/agilajah/vein/)
+
 <div align="center">
 
 <img src="assets/banner.png" alt="vein — hybrid agentic browser in Blood" width="100%">
